@@ -13,7 +13,9 @@ import {
     DIRECT_PROVIDER_OPTIONS,
     GENERATE_RAW_TIMEOUT_MS,
     INLINE_TAG_RE,
+    MAX_REGISTERED_FOLDERS,
     addMessageHold,
+    addPeanutSubfolder,
     bindWheelScroll,
     callDirectClassifierApi,
     clearMessageHolds,
@@ -22,30 +24,40 @@ import {
     discoverAllSpriteFolders,
     fetchAllSpriteGroups,
     fetchFolderSprites,
+    fetchMultiFolderSprites,
     fillSelect,
     findBaseFolder,
     formatLabels,
     getActiveSpeakingChar,
-    getButterActiveFolder,
+    getBaseFolderCandidates,
+    getButterActiveFolders,
     getButterSharedOptions,
     getCachedSpriteFolders,
     getGroupMembers,
+    getMultiFolderSpritesSync,
     getProviderDefaultModel,
     isButterCharDisabled,
+    isElVisible,
     isGroupChat,
     isMessageHeld,
     isSlashMade,
+    normalizeFolderList,
+    openSpriteActionModal,
     plainMessageText,
     preloadImage,
     registerJellyBridge,
     releaseMessageHold,
     resolveMessageChar,
     restoreTabScroll,
+    safeDecode,
     safeFolderName,
     saveChatSoon,
+    spriteFileInfo,
     spriteListCache,
     toZoomSafePath,
+    trimSlashes,
     uniqueLabels,
+    upsertFolderCacheEntry,
     withTimeout,
 } from './pb-shared.js';
 
@@ -59,7 +71,6 @@ const SINGLE_INLINE_LLM_PROMPT = 'Select the single best-matching image label fo
 const DEFAULT_INLINE_LLM_PROMPT = 'The message below is divided into numbered sections ([Part 1], [Part 2], ...). For EACH section, choose the single best-matching image label for the character\'s emotion or scene in that section, or write NONE if no image fits or the emotion has not changed. You MUST output one line for every section in order, strictly formatted as:\n1: LABEL\n2: LABEL\n(Example with 4 sections:\n1: smile\n2: NONE\n3: blush\n4: surprised)\nOutput ONLY those numbered lines with no explanation. Available labels: {{label2}}';
 
 const DEFAULTS = {
-    adInlineEnabled: false,
     adInlinePrompts: [
         { name: 'Illustration Style', text: DEFAULT_INLINE_PROMPT },
         { name: 'Single at End', text: SINGLE_INLINE_PROMPT },
@@ -79,10 +90,11 @@ const DEFAULTS = {
     ],
     adInlineLlmActive: 0,
     adInlineFolders: {},
+    savedSubfolders: [],
 };
 
 const MIGRATE_KEYS = Object.keys(DEFAULTS);
-const BOOLEAN_SETTINGS = ['adInlineEnabled', 'adInlineDropLast'];
+const BOOLEAN_SETTINGS = ['adInlineDropLast'];
 const STRING_SETTINGS = ['adInlineDirectProvider', 'adInlineDirectModel'];
 
 const PROMPT_SETS = {
@@ -193,6 +205,7 @@ function getSettings() {
         if (typeof s[key] !== 'string') s[key] = DEFAULTS[key];
     }
     if (!s.adInlineFolders || typeof s.adInlineFolders !== 'object') s.adInlineFolders = {};
+    if (!Array.isArray(s.savedSubfolders)) s.savedSubfolders = [];
     if (!INLINE_SOURCES.includes(s.adInlineSource)) s.adInlineSource = DEFAULTS.adInlineSource;
     s.adInlineChance = Number.isFinite(Number(s.adInlineChance))
         ? Math.min(100, Math.max(0, Math.round(Number(s.adInlineChance))))
@@ -268,8 +281,7 @@ function getPanelWrap() {
 }
 
 function isSettingsPanelOpen() {
-    const wrap = getPanelWrap();
-    return Boolean(wrap && wrap.offsetParent !== null);
+    return isElVisible(getPanelWrap());
 }
 
 /* ---------- 인라인 감정표현 ---------- */
@@ -287,43 +299,64 @@ function parseInlineLabels(mes, availableLabels) {
 const baseFolderByAvatar = new Map();
 const inlineLoadTried = new Set();
 
-function getPrimaryFolderSync(ch) {
-    if (!ch) return '';
-    return getButterActiveFolder(ch) || baseFolderByAvatar.get(ch.avatar) || '';
+function getPrimaryFoldersSync(ch) {
+    if (!ch) return [];
+    const butterFolders = getButterActiveFolders(ch);
+    if (butterFolders.length) return butterFolders;
+    const base = baseFolderByAvatar.get(ch.avatar);
+    return base ? [base] : [];
 }
 
-function getInlineFolderOverride(ch = null) {
+function getInlineFoldersOverride(ch = null) {
     const target = ch || getPanelTargetChar();
-    return target ? (getSettings().adInlineFolders[target.avatar] || '') : '';
+    return target ? normalizeFolderList(getSettings().adInlineFolders?.[target.avatar], MAX_REGISTERED_FOLDERS) : [];
+}
+
+function getInlineActiveFoldersSync(ch = null) {
+    const target = ch || getPanelTargetChar();
+    if (!target) return [];
+    const saved = getInlineFoldersOverride(target);
+    if (saved.length) return saved;
+    const base = baseFolderByAvatar.get(target.avatar);
+    return base ? [base] : [];
+}
+
+function sameFolderLists(a, b) {
+    return a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
 function getInlineSpritesSync(ch = null) {
     const target = ch || getPanelTargetChar();
     if (!target) return [];
-    const own = getInlineFolderOverride(target);
-    const folder = own || getPrimaryFolderSync(target);
-    return folder ? (spriteListCache.get(safeFolderName(folder)) || []) : [];
+    return getMultiFolderSpritesSync(getInlineActiveFoldersSync(target));
 }
 
 function scheduleInlineSpriteLoad(ch = null) {
     const target = ch || getPanelTargetChar();
-    const s = getSettings();
-    if (!target || !isEnabled() || !s.adInlineEnabled || isButterCharDisabled(target)) return;
-    const key = `${target.avatar}|${getPrimaryFolderSync(target)}|${s.adInlineFolders[target.avatar] || ''}`;
+    if (!target || !isEnabled() || isButterCharDisabled(target)) return;
+    const key = `${target.avatar}|${getPrimaryFoldersSync(target).join(',')}|${getInlineActiveFoldersSync(target).join(',')}`;
     if (inlineLoadTried.has(key)) return;
     inlineLoadTried.add(key);
     loadSpriteSets(target).then(() => renderAllInlineTags()).catch((e) => console.error('[PB&J Jelly] inline sprite load failed', e));
 }
 
 async function loadSpriteSets(ch) {
-    const s = getSettings();
-    let folder1 = getPrimaryFolderSync(ch);
-    if (!folder1) folder1 = (await findBaseFolder(ch)).baseFolder;
-    if (folder1) baseFolderByAvatar.set(ch.avatar, folder1);
-    const sprites1 = folder1 ? await fetchFolderSprites(folder1) : [];
-    const own = s.adInlineFolders[ch.avatar] || '';
-    const sprites2 = own ? await fetchFolderSprites(own) : sprites1;
-    return { sprites1, sprites2, own };
+    let base = baseFolderByAvatar.get(ch.avatar) || '';
+    let folders1 = getPrimaryFoldersSync(ch);
+    let folders2 = getInlineActiveFoldersSync(ch);
+    if (!folders1.length || !folders2.length) {
+        if (!base) {
+            base = (await findBaseFolder(ch)).baseFolder;
+            if (base) baseFolderByAvatar.set(ch.avatar, base);
+        }
+        if (!folders1.length && base) folders1 = [base];
+        if (!folders2.length && base) folders2 = [base];
+    }
+    const sprites1 = folders1.length ? await fetchMultiFolderSprites(folders1) : [];
+    const sprites2 = sameFolderLists(folders1, folders2)
+        ? sprites1
+        : (folders2.length ? await fetchMultiFolderSprites(folders2) : []);
+    return { sprites1, sprites2, folders1, folders2 };
 }
 
 function buildInlineLabels(sprites1, sprites2) {
@@ -352,7 +385,7 @@ async function refreshInlinePrompt(roll = false) {
     if (typeof ctx.setExtensionPrompt !== 'function') return;
     const clear = () => ctx.setExtensionPrompt(INLINE_PROMPT_ID, '', 1, 0, false, 0);
     const s = getSettings();
-    if (!isEnabled() || !s.adInlineEnabled) return clear();
+    if (!isEnabled()) return clear();
     const ch = getActiveSpeakingChar();
     if (!ch || isButterCharDisabled(ch)) return clear();
     try {
@@ -386,9 +419,10 @@ function buildInlineLabelMap(sprites) {
 function makeInlineCtx(ch = null) {
     const target = ch || getPanelTargetChar();
     const sprites = getInlineSpritesSync(target);
+    const sameAsButter = target ? sameFolderLists(getPrimaryFoldersSync(target), getInlineActiveFoldersSync(target)) : false;
     return {
         ch: target,
-        own: getInlineFolderOverride(target),
+        sameAsButter,
         sprites,
         byLabel: buildInlineLabelMap(sprites),
         multi: getButterSharedOptions().allowMultiple,
@@ -397,14 +431,14 @@ function makeInlineCtx(ch = null) {
 
 function resolveInlineSrc(label, m, ic) {
     const lower = label.toLowerCase();
-    const { own, byLabel, multi } = ic;
-    if (!own && m?.extra?.expr_avatar && String(m.extra.expr_label || '').toLowerCase() === lower) {
+    const { sameAsButter, byLabel, multi } = ic;
+    if (sameAsButter && m?.extra?.expr_avatar && String(m.extra.expr_label || '').toLowerCase() === lower) {
         return toZoomSafePath(m.extra.expr_avatar);
     }
     const matched = byLabel.get(lower);
     if (!matched?.length) return null;
     let sp = matched[0];
-    if (own && matched.length > 1 && multi) {
+    if (matched.length > 1 && multi) {
         const seed = `${m?.send_date ?? ''}|${lower}`;
         let h = 0;
         for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) >>> 0;
@@ -448,7 +482,7 @@ function renderInlineTagsInMes(mesEl, icCache = null) {
     const idAttr = mesEl.getAttribute('mesid');
     const m = idAttr !== null ? getContext().chat?.[Number(idAttr)] : null;
     const ch = resolveMessageChar(m);
-    const active = isEnabled() && s.adInlineEnabled && Boolean(ch) && !isButterCharDisabled(ch);
+    const active = isEnabled() && Boolean(ch) && !isButterCharDisabled(ch);
 
     let ic = null;
     const getIc = () => {
@@ -507,7 +541,7 @@ function renderInlineTagsInMes(mesEl, icCache = null) {
 }
 
 function renderInlineTagsById(msgId) {
-    if (!isEnabled() || !getSettings().adInlineEnabled) return;
+    if (!isEnabled()) return;
     const el = document.querySelector(`#chat .mes[mesid="${msgId}"]`);
     if (el) renderInlineTagsInMes(el);
 }
@@ -693,7 +727,7 @@ function insertInlineTagsIntoParagraphs(text, placements) {
 const inlineApiPending = new WeakSet();
 async function classifyInlineViaApi(msgId, deferApply = false) {
     const s = getSettings();
-    if (!isEnabled() || !s.adInlineEnabled || s.adInlineSource === 'ai') return;
+    if (!isEnabled() || s.adInlineSource === 'ai') return;
     const ctx = getContext();
     const targetChat = ctx.chat;
     const m = targetChat?.[msgId];
@@ -768,12 +802,6 @@ async function classifyInlineViaApi(msgId, deferApply = false) {
 
 let folderRefreshToken = 0;
 
-function setDisabled(box, off) {
-    if (!box) return;
-    box.classList.toggle('pbj-disabled', off);
-    for (const f of box.querySelectorAll('input, textarea, select, button')) f.disabled = off;
-}
-
 function syncInlineSourceVisibility(wrap) {
     const source = getSettings().adInlineSource;
     const directSub = wrap.querySelector('#ad_inline_direct_sub');
@@ -798,17 +826,198 @@ function populateDirectProviders(wrap, selectId = 'ad_inline_provider', savedKey
     }
 }
 
-function fillInlineFolderSelect(wrap, folderOptions, selected, count) {
-    const el = wrap.querySelector('#ad_inline_folder');
-    const statusEl = wrap.querySelector('#ad_inline_folder_status');
-    if (!el) return;
-    const opts = [['', 'Same as Butter Image Folder'], ...folderOptions];
-    if (selected && !opts.some(([v]) => v === selected)) opts.push([selected, `📁 ${selected}`]);
-    fillSelect(el, opts, selected);
-    if (statusEl) {
-        statusEl.textContent = selected
-            ? `Inline folder: ${selected} (${count})`
-            : `Using Butter Image Folder (${count})`;
+function renderInlinePreviewGrid(wrap, sprites, activeFolders = []) {
+    const grid = wrap.querySelector('#ad_inline_preview_grid');
+    const btn = wrap.querySelector('#ad_inline_preview_btn');
+    const searchEl = wrap.querySelector('#ad_inline_preview_search');
+    if (!grid || !btn) return;
+    btn.title = `View images in folder (${sprites.length})`;
+    btn.setAttribute('aria-label', btn.title);
+
+    const folders = Array.isArray(activeFolders) ? activeFolders : (activeFolders ? [activeFolders] : []);
+    const multiFolder = folders.length > 1;
+
+    const q = String(searchEl?.value ?? '').trim().toLowerCase();
+    const filtered = q
+        ? sprites.filter(s => {
+            const fn = spriteFileInfo(s).fileName.toLowerCase();
+            return fn.includes(q) || (s.label || '').toLowerCase().includes(q) || (s.folder || '').toLowerCase().includes(q);
+        })
+        : sprites;
+
+    grid.replaceChildren();
+    if (!filtered.length) {
+        const empty = document.createElement('small');
+        empty.className = 'pbj-desc';
+        empty.style.gridColumn = '1 / -1';
+        empty.textContent = q
+            ? `No images match "${q}".`
+            : 'There are no image files directly in the selected folder(s). Please check whether they are in a subfolder.';
+        grid.append(empty);
+        return;
+    }
+    for (const s of filtered) {
+        const fileName = safeDecode((s.path || '').split('?')[0].split('/').pop() || s.label);
+        const targetFolder = s.folder || folders[0] || '';
+        const cell = document.createElement('div');
+        cell.className = 'pbj-jl-preview-cell';
+        cell.title = multiFolder && targetFolder
+            ? `[${targetFolder}] ${fileName}\nClick to rename or delete`
+            : `${fileName}\nClick to rename or delete`;
+        const img = document.createElement('img');
+        img.src = s.path;
+        img.loading = 'lazy';
+        const span = document.createElement('span');
+        span.textContent = s.label || fileName;
+        cell.append(img, span);
+        cell.addEventListener('click', () => openSpriteActionModal(targetFolder, s, () => {
+            refreshInlineFolders(false);
+            renderAllInlineTags();
+        }));
+        grid.append(cell);
+    }
+}
+
+async function applyInlineFoldersOverride(folderPaths, openPreview = false) {
+    const wrap = getPanelWrap();
+    if (openPreview && wrap) {
+        const previewWrap = wrap.querySelector('#ad_inline_preview_wrap');
+        const btn = wrap.querySelector('#ad_inline_preview_btn');
+        if (previewWrap && btn) {
+            previewWrap.hidden = false;
+            btn.classList.add('pbj-active');
+            btn.setAttribute('aria-expanded', 'true');
+        }
+    }
+
+    const ch = getPanelTargetChar();
+    const list = normalizeFolderList(folderPaths, MAX_REGISTERED_FOLDERS);
+    if (ch) {
+        const st = getSettings();
+        const base = baseFolderByAvatar.get(ch.avatar) || getBaseFolderCandidates(ch).roots[0] || '';
+        if (!list.length || (list.length === 1 && list[0] === base)) {
+            delete st.adInlineFolders[ch.avatar];
+        } else {
+            st.adInlineFolders[ch.avatar] = list;
+        }
+        saveSettings();
+        if (list.length) {
+            try { await fetchMultiFolderSprites(list); } catch { /* ignore */ }
+        }
+    }
+    await refreshInlineFolders();
+    await refreshInlinePrompt();
+    renderAllInlineTags();
+}
+
+function renderInlineFolderSlots(wrap) {
+    const host = wrap.querySelector('#ad_inline_folder_slots');
+    const addBtn = wrap.querySelector('#ad_inline_folder_add');
+    const countEl = wrap.querySelector('#ad_inline_folder_count');
+    if (!host) return;
+
+    const allOpts = wrap._adInlineFolderOptions || [];
+    const activeFolders = normalizeFolderList(wrap._adInlineActiveFolders, MAX_REGISTERED_FOLDERS);
+    const hasTarget = Boolean(wrap._adInlineTargetAvatar);
+    const extraEmpty = hasTarget && Boolean(wrap._adInlinePendingSlot) && activeFolders.length < MAX_REGISTERED_FOLDERS;
+    const slotValues = !hasTarget
+        ? ['']
+        : (extraEmpty ? [...activeFolders, ''] : (activeFolders.length ? activeFolders : ['']));
+
+    host.replaceChildren();
+    slotValues.forEach((val, idx) => {
+        const row = document.createElement('div');
+        row.className = 'pbj-jl-folder-slot';
+
+        if (slotValues.length > 1) {
+            const num = document.createElement('span');
+            num.className = 'pbj-jl-slot-num';
+            num.textContent = String(idx + 1);
+            row.append(num);
+        }
+
+        const select = document.createElement('select');
+        select.className = 'text_pole pbj-jl-folder-select';
+        select.title = `Inline image folder ${idx + 1}`;
+        select.disabled = !hasTarget;
+
+        const otherSelected = new Set(activeFolders.filter((_, i) => i !== idx));
+        const opts = [];
+        if (!hasTarget) {
+            opts.push(['', isGroupChat() ? 'No group members found' : 'Please open a chat first']);
+        } else {
+            if (!val) opts.push(['', 'Select a folder...']);
+            for (const [optVal, optLabel] of allOpts) {
+                opts.push([optVal, optLabel]);
+            }
+            if (val && !opts.some(([v]) => v === val)) {
+                opts.push([val, `📁 ${val}`]);
+            }
+        }
+        fillSelect(select, opts, val);
+        if (hasTarget) {
+            for (const opt of select.options) {
+                if (opt.value && otherSelected.has(opt.value)) opt.disabled = true;
+            }
+        }
+
+        select.addEventListener('change', (e) => {
+            const newVal = String(e.target.value || '');
+            const next = [...activeFolders];
+            if (idx < next.length) {
+                if (newVal) next[idx] = newVal;
+                else next.splice(idx, 1);
+            } else if (newVal) {
+                next.push(newVal);
+            }
+            wrap._adInlinePendingSlot = false;
+            applyInlineFoldersOverride(next, true);
+        });
+        row.append(select);
+
+        if (hasTarget && val.includes('/')) {
+            const upBtn = document.createElement('button');
+            upBtn.type = 'button';
+            upBtn.className = 'pbj-jl-icon-btn';
+            upBtn.title = 'Go to parent folder';
+            upBtn.setAttribute('aria-label', 'Go to parent folder');
+            upBtn.innerHTML = '<i class="fa-solid fa-arrow-up"></i>';
+            upBtn.addEventListener('click', () => {
+                const parent = val.split('/')[0];
+                const next = [...activeFolders];
+                next[idx] = parent;
+                wrap._adInlinePendingSlot = false;
+                applyInlineFoldersOverride(next, true);
+            });
+            row.append(upBtn);
+        }
+
+        if (hasTarget && slotValues.length > 1) {
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'pbj-jl-icon-btn pbj-jl-slot-del';
+            delBtn.title = 'Remove folder';
+            delBtn.setAttribute('aria-label', 'Remove folder');
+            delBtn.innerHTML = '<i class="fa-solid fa-xmark"></i>';
+            delBtn.addEventListener('click', () => {
+                if (idx >= activeFolders.length) {
+                    wrap._adInlinePendingSlot = false;
+                    renderInlineFolderSlots(wrap);
+                } else {
+                    const next = activeFolders.filter((_, i) => i !== idx);
+                    wrap._adInlinePendingSlot = false;
+                    applyInlineFoldersOverride(next, true);
+                }
+            });
+            row.append(delBtn);
+        }
+
+        host.append(row);
+    });
+
+    if (countEl) countEl.textContent = String(hasTarget ? activeFolders.length : 0);
+    if (addBtn) {
+        addBtn.disabled = !hasTarget || activeFolders.length >= MAX_REGISTERED_FOLDERS || extraEmpty;
     }
 }
 
@@ -847,7 +1056,8 @@ function renderGroupMemberPicker(wrap) {
         btn.className = 'pbj-jl-member-chip';
         if (active) btn.classList.add('pbj-jl-member-active');
         if (disabled) btn.classList.add('pbj-jl-member-off');
-        const folderHint = s.adInlineFolders[ch.avatar] ? ` (${s.adInlineFolders[ch.avatar]})` : '';
+        const ownFolders = getInlineFoldersOverride(ch);
+        const folderHint = ownFolders.length ? ` (${ownFolders.join(', ')})` : '';
         btn.title = `${ch.name}${folderHint}${disabled ? ' [Off in Butter]' : ''}`;
 
         const img = document.createElement('img');
@@ -867,6 +1077,7 @@ function renderGroupMemberPicker(wrap) {
         btn.addEventListener('click', () => {
             if (selectedGroupAvatar === ch.avatar) return;
             selectedGroupAvatar = ch.avatar;
+            wrap._adInlinePendingSlot = false;
             refreshInlineFolders();
         });
         listEl.append(btn);
@@ -887,22 +1098,29 @@ async function refreshInlineFolders(forceScan = false) {
     const wrap = getPanelWrap();
     if (!wrap) return;
     const s = getSettings();
-    if (!forceScan && !s.adInlineEnabled && !isSettingsPanelOpen()) return;
+    if (!forceScan && !isEnabled() && !isSettingsPanelOpen()) return;
 
     const token = ++folderRefreshToken;
     renderGroupMemberPicker(wrap);
 
     const ch = getPanelTargetChar();
-    const inlineFolderEl = wrap.querySelector('#ad_inline_folder');
     const statusEl = wrap.querySelector('#ad_inline_folder_status');
+    const inputEl = wrap.querySelector('#ad_inline_folder_input');
 
     if (!ch) {
-        if (inlineFolderEl) fillSelect(inlineFolderEl, [['', isGroupChat() ? 'No group members found' : 'Please open a chat first']], '');
         if (statusEl) {
             statusEl.textContent = isGroupChat()
                 ? 'Add members to this group chat to configure their inline folders.'
                 : 'Open a character or group chat to load folders.';
         }
+        wrap._adInlineSprites = [];
+        wrap._adInlineActiveFolders = [];
+        wrap._adInlineEffectiveFolders = [];
+        wrap._adInlineFolderOptions = [];
+        wrap._adInlineTargetAvatar = null;
+        wrap._adInlinePendingSlot = false;
+        renderInlineFolderSlots(wrap);
+        renderInlinePreviewGrid(wrap, [], []);
         return;
     }
 
@@ -913,8 +1131,9 @@ async function refreshInlineFolders(forceScan = false) {
     if (token !== folderRefreshToken) return;
 
     if (baseFolder) baseFolderByAvatar.set(ch.avatar, baseFolder);
-    const activeFolder = getPrimaryFolderSync(ch) || baseFolder;
-    const activeSprites = activeFolder ? await fetchFolderSprites(activeFolder) : [];
+    const savedFolders = getInlineFoldersOverride(ch);
+    const activeFolders = savedFolders.length ? savedFolders : (baseFolder ? [baseFolder] : []);
+    const inlineSprites = activeFolders.length ? await fetchMultiFolderSprites(activeFolders) : [];
     if (token !== folderRefreshToken) return;
 
     const folderOptions = [];
@@ -934,14 +1153,36 @@ async function refreshInlineFolders(forceScan = false) {
         const prefix = g.folder.includes('/') ? '↳ ' : '📁 ';
         pushOpt(g.folder, `${prefix}${g.folder} (${g.sprites.length})`);
     }
-    if (activeFolder && !optSeen.has(activeFolder)) {
-        pushOpt(activeFolder, `📁 ${activeFolder} (${activeSprites.length})`);
+    for (const folder of activeFolders) {
+        if (!optSeen.has(folder)) {
+            const cnt = spriteListCache.get(safeFolderName(folder))?.length ?? 0;
+            pushOpt(folder, `📁 ${folder} (${cnt})`);
+        }
     }
 
-    const inlineOwn = s.adInlineFolders[ch.avatar] || '';
-    const inlineSprites = inlineOwn ? await fetchFolderSprites(inlineOwn) : activeSprites;
-    if (token !== folderRefreshToken) return;
-    fillInlineFolderSelect(wrap, folderOptions, inlineOwn, inlineSprites.length);
+    if (wrap._adInlineTargetAvatar !== ch.avatar) wrap._adInlinePendingSlot = false;
+    wrap._adInlineTargetAvatar = ch.avatar;
+    wrap._adInlineFolderOptions = folderOptions;
+    wrap._adInlineSprites = inlineSprites;
+    wrap._adInlineActiveFolders = activeFolders;
+    wrap._adInlineEffectiveFolders = activeFolders;
+
+    const charPrefix = isGroupChat() ? `[${ch.name}] ` : '';
+    if (statusEl) {
+        statusEl.textContent = activeFolders.length > 1
+            ? `${charPrefix}Current folders (${activeFolders.length}/${MAX_REGISTERED_FOLDERS}): ${activeFolders.join(', ')} (${inlineSprites.length})`
+            : `${charPrefix}Current folder: ${activeFolders[0] || '(none)'} (${inlineSprites.length})`;
+    }
+    if (inputEl) {
+        const lastEff = activeFolders[activeFolders.length - 1] || baseFolder || '';
+        const root = lastEff.includes('/') ? lastEff.split('/')[0] : lastEff;
+        inputEl.placeholder = root
+            ? `Enter a subfolder name inside ${root} (e.g. dress)`
+            : 'Enter subfolder name (e.g. dress)';
+    }
+
+    renderInlineFolderSlots(wrap);
+    renderInlinePreviewGrid(wrap, inlineSprites, activeFolders);
 }
 
 /* ---------- 프롬프트 탭 ---------- */
@@ -1080,7 +1321,6 @@ function syncInlineControls() {
     if (!wrap) return;
     const s = getSettings();
 
-    wrap.querySelector('#ad_inline_enable').checked = Boolean(s.adInlineEnabled);
     const inlineEl = wrap.querySelector('#ad_inline_prompt');
     if (inlineEl && document.activeElement !== inlineEl) inlineEl.value = s.adInlinePrompts[s.adInlineActive]?.text ?? '';
     renderPromptTabs(wrap, 'inline');
@@ -1106,163 +1346,172 @@ function syncInlineControls() {
 /* ---------- 설정 패널 UI (#pbj-panel-jelly) ---------- */
 
 const BOXES_HTML = `
-  <fieldset class="pbj-box pbj-collapsible">
-    <legend class="pbj-toggle" tabindex="0" role="button" aria-expanded="true">
-      <i class="fa-solid fa-comment-dots"></i>Inline Expression<i class="fa-solid fa-chevron-right pbj-chevron"></i>
-    </legend>
+  <!-- 박스 1: 인라인 감정표현 폴더 · 소스 · 프롬프트 -->
+  <fieldset class="pbj-box">
+    <legend><i class="fa-solid fa-comment-dots"></i>Inline Expression</legend>
 
     <div class="pbj-item">
-      <div class="pbj-opt pbj-opt-row">
-        <label class="pbj-opt-main" for="ad_inline_enable">
-          <span class="pbj-opt-title">Inline expression images</span>
+      <div class="pbj-field pbj-jl-group-box" id="ad_inline_group_wrap" hidden>
+        <div class="pbj-field-head">
+          <span class="pbj-field-name"><i class="fa-solid fa-users" style="margin-right:4px;"></i>Group Member</span>
+        </div>
+        <small class="pbj-desc">Select a member to choose their inline image folder.</small>
+        <div class="pbj-jl-member-list" id="ad_inline_member_list"></div>
+      </div>
+
+      <div class="pbj-field">
+        <div class="pbj-field-head">
+          <span class="pbj-field-name">Image Folder <small class="pbj-jl-member-badge" id="ad_inline_member_badge" hidden></small></span>
+          <span class="pbj-head-btns">
+            <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_folder_info_btn"
+                    title="Show details" aria-label="Show details" aria-expanded="false">
+              <i class="fa-solid fa-circle-info"></i>
+            </button>
+            <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_preview_btn"
+                    title="Preview images in folder" aria-label="Preview images in folder" aria-expanded="false">
+              <i class="fa-solid fa-images"></i>
+            </button>
+            <button type="button" class="pbj-reset" id="ad_inline_folder_refresh"
+                    title="Refresh folders and images" aria-label="Refresh">
+              <i class="fa-solid fa-arrows-rotate"></i>
+            </button>
+          </span>
+        </div>
+        <small class="pbj-desc" id="ad_inline_folder_info" hidden style="margin-bottom:4px;">Images in the registered folder(s) (up to 3) are passed as <code>{{label2}}</code>.</small>
+        <div class="pbj-field-head pbj-jl-folder-status-row">
+          <small class="pbj-desc" id="ad_inline_folder_status"></small>
+          <button type="button" id="ad_inline_folder_add" class="pbj-jl-btn pbj-jl-folder-add-btn" title="Register another inline image folder (up to 3)">
+            <i class="fa-solid fa-plus"></i> Add folder (<span id="ad_inline_folder_count">0</span>/3)
+          </button>
+        </div>
+        <div id="ad_inline_folder_slots" class="pbj-jl-folder-slots"></div>
+        <div class="pbj-jl-input-row">
+          <input type="text" id="ad_inline_folder_input" class="text_pole" placeholder="Enter subfolder name (e.g. dress)">
+          <button type="button" id="ad_inline_folder_apply" class="pbj-jl-btn">Add subfolder</button>
+        </div>
+        <small class="pbj-desc">If needed, enter a subfolder name inside the selected main folder to find it and add it to the list.</small>
+        <small class="pbj-desc pbj-warn" id="ad_inline_folder_msg" hidden></small>
+        <div class="pbj-jl-preview-wrap" id="ad_inline_preview_wrap" hidden>
+          <input type="search" id="ad_inline_preview_search" class="text_pole pbj-jl-preview-search" placeholder="Search image name">
+          <div class="pbj-jl-preview-grid" id="ad_inline_preview_grid"></div>
+        </div>
+      </div>
+
+      <div class="pbj-jl-divider" role="separator"></div>
+
+      <div class="pbj-field">
+        <div class="pbj-field-head">
+          <label class="pbj-field-name" for="ad_inline_source">Expression source</label>
+        </div>
+        <select id="ad_inline_source" class="text_pole">
+          <option value="ai">Sent with the prompt (no extra request)</option>
+          <option value="main">Main API (extra request)</option>
+          <option value="direct">Secondary API (extra request)</option>
+        </select>
+      </div>
+
+      <div class="pbj-modes" id="ad_inline_direct_sub" style="padding-left:0;" hidden>
+        <label class="pbj-field" for="ad_inline_provider">
+          <span class="pbj-field-name">Provider</span>
+          <select id="ad_inline_provider" class="text_pole">
+            ${DIRECT_PROVIDER_OPTIONS}
+          </select>
         </label>
-        <span class="pbj-head-btns">
-          <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_enable_info_btn"
+        <div class="pbj-field">
+          <div class="pbj-field-head">
+            <label class="pbj-field-name" for="ad_inline_model">Model</label>
+          </div>
+          <input type="text" id="ad_inline_model" class="text_pole" placeholder="e.g. gemini-2.5-flash, gpt-4o-mini">
+        </div>
+        <small class="pbj-desc">Independent from Butter’s Classifier API. Uses the API key already saved in SillyTavern for this provider.</small>
+      </div>
+
+      <div class="pbj-jl-tpl-editor" id="ad_inline_llm_editor" hidden>
+        <div class="pbj-head pbj-head-row">
+          <span>LLM Prompt</span>
+          <span class="pbj-head-btns">
+            <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_llm_info_btn"
+                    title="Show details" aria-label="Show details" aria-expanded="false">
+              <i class="fa-solid fa-circle-info"></i>
+            </button>
+            <button type="button" class="pbj-reset" id="ad_inline_llm_reset" title="Reset this prompt to default" aria-label="Reset to default">
+              <i class="fa-solid fa-rotate-left"></i>
+            </button>
+          </span>
+        </div>
+        <small class="pbj-desc" id="ad_inline_llm_info" hidden>The instruction sent to the API every time an AI message arrives. The message is split into sections by length (the AI may put an image after any section, including the last one, or answer NONE for a section), and one label is chosen per section so images appear between paragraphs. You can keep several prompts and switch between them with the number tabs; only the selected one is used.</small>
+        <div id="ad_inline_llm_tabs"></div>
+        <div class="pbj-opt pbj-opt-row" id="ad_inline_droplast_row" hidden>
+          <label class="pbj-opt-main" for="ad_inline_droplast">
+            <span class="pbj-opt-title">Remove the last image</span>
+          </label>
+          <span class="pbj-head-btns">
+            <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_droplast_info_btn"
+                    title="Show details" aria-label="Show details" aria-expanded="false">
+              <i class="fa-solid fa-circle-info"></i>
+            </button>
+            <label class="pbj-switch" for="ad_inline_droplast">
+              <input type="checkbox" id="ad_inline_droplast"><span class="pbj-slider"></span>
+            </label>
+          </span>
+        </div>
+        <small class="pbj-desc" id="ad_inline_droplast_desc" hidden>When there are 2 or more images, removes the trailing image attached at the very bottom rather than inserted within the text.</small>
+        <textarea id="ad_inline_llm_prompt" class="text_pole" rows="3"></textarea>
+        <small class="pbj-desc pbj-jl-vars">Available variables: <code>{{label1}}</code>, <code>{{label2}}</code></small>
+      </div>
+
+      <div class="pbj-jl-tpl-editor" id="ad_inline_prompt_editor">
+        <div class="pbj-head pbj-head-row">
+          <span>Inline Prompt</span>
+          <span class="pbj-head-btns">
+            <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_prompt_info_btn"
+                    title="Show details" aria-label="Show details" aria-expanded="false">
+              <i class="fa-solid fa-circle-info"></i>
+            </button>
+            <button type="button" class="pbj-reset" id="ad_inline_reset" title="Reset this prompt to default" aria-label="Reset to default">
+              <i class="fa-solid fa-rotate-left"></i>
+            </button>
+          </span>
+        </div>
+        <small class="pbj-desc" id="ad_inline_prompt_info" hidden>Added to the main AI’s prompt at the bottom of the chat every time it generates a reply. It tells the AI to insert expression tags using labels from your folder (e.g. naturally placed at emotional shifts or at the end, up to 1-2 tags). You can keep several prompts and switch between them with the number tabs; only the selected one is used.</small>
+        <div id="ad_inline_tabs"></div>
+        <textarea id="ad_inline_prompt" class="text_pole" rows="4"></textarea>
+        <small class="pbj-desc pbj-jl-vars">Available variables: <code>{{label1}}</code>, <code>{{label2}}</code></small>
+        <small class="pbj-desc pbj-jl-vars">Keep the tag format <code>[expr:LABEL]</code>.</small>
+      </div>
+    </div>
+  </fieldset>
+
+  <!-- 박스 2: 인라인 표시 설정 (확률 · 크기 · 일괄 제거) -->
+  <fieldset class="pbj-box">
+    <legend><i class="fa-solid fa-sliders"></i>Inline Settings</legend>
+
+    <div class="pbj-item">
+      <div class="pbj-field">
+        <div class="pbj-field-head">
+          <label class="pbj-field-name" for="ad_inline_chance">Image probability (%)</label>
+          <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_chance_info_btn"
                   title="Show details" aria-label="Show details" aria-expanded="false">
             <i class="fa-solid fa-circle-info"></i>
           </button>
-          <label class="pbj-switch" for="ad_inline_enable">
-            <input type="checkbox" id="ad_inline_enable"><span class="pbj-slider"></span>
-          </label>
-        </span>
+        </div>
+        <small class="pbj-desc" id="ad_inline_chance_info" hidden>Chance of using an inline image for each new reply. 100 = every reply, 0 = never. For “Sent with the prompt”, the instruction is only added to the prompt when the roll succeeds.</small>
+        <input type="number" id="ad_inline_chance" class="text_pole" min="0" max="100" step="1" value="100">
       </div>
-      <small class="pbj-desc" id="ad_inline_enable_info" hidden>Shows an image from the folder below inside the message. Choose who picks the expression: the main AI (it writes a tag like [expr:joy] in its reply, no extra request) or a separate request to an API (one extra request per reply; the image is added at the end of the message).</small>
 
-      <div class="pbj-modes" id="ad_inline_sub" style="padding-left:0;">
-        <div class="pbj-field pbj-jl-group-box" id="ad_inline_group_wrap" hidden>
-          <div class="pbj-field-head">
-            <span class="pbj-field-name"><i class="fa-solid fa-users" style="margin-right:4px;"></i>Group Member</span>
-          </div>
-          <small class="pbj-desc">Select a member to choose their inline image folder.</small>
-          <div class="pbj-jl-member-list" id="ad_inline_member_list"></div>
+      <div class="pbj-field">
+        <div class="pbj-field-head">
+          <span class="pbj-field-name">Image width (%)</span>
+          <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_width_info_btn"
+                  title="Show details" aria-label="Show details" aria-expanded="false">
+            <i class="fa-solid fa-circle-info"></i>
+          </button>
         </div>
-
-        <div class="pbj-field">
-          <div class="pbj-field-head">
-            <label class="pbj-field-name" for="ad_inline_source">Expression source</label>
-          </div>
-          <select id="ad_inline_source" class="text_pole">
-            <option value="ai">Sent with the prompt (no extra request)</option>
-            <option value="main">Main API (extra request)</option>
-            <option value="direct">Secondary API (extra request)</option>
-          </select>
-        </div>
-
-        <div class="pbj-field">
-          <div class="pbj-field-head">
-            <label class="pbj-field-name" for="ad_inline_chance">Image probability (%)</label>
-            <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_chance_info_btn"
-                    title="Show details" aria-label="Show details" aria-expanded="false">
-              <i class="fa-solid fa-circle-info"></i>
-            </button>
-          </div>
-          <small class="pbj-desc" id="ad_inline_chance_info" hidden>Chance of using an inline image for each new reply. 100 = every reply, 0 = never. For “Sent with the prompt”, the instruction is only added to the prompt when the roll succeeds.</small>
-          <input type="number" id="ad_inline_chance" class="text_pole" min="0" max="100" step="1" value="100">
-        </div>
-
-        <div class="pbj-field">
-          <div class="pbj-field-head">
-            <span class="pbj-field-name">Image width (%)</span>
-            <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_width_info_btn"
-                    title="Show details" aria-label="Show details" aria-expanded="false">
-              <i class="fa-solid fa-circle-info"></i>
-            </button>
-          </div>
-          <small class="pbj-desc" id="ad_inline_width_info" hidden>Width of inline images relative to the message text (10–100). Applied by screen size: Phone (≤600px) / Tablet (601–1024px) / PC (&gt;1024px).</small>
-          <div style="display:flex; gap:8px;">
-            <label style="flex:1;"><small>Phone</small><input type="number" id="ad_inline_w_phone" class="text_pole" min="10" max="100" step="1" value="100"></label>
-            <label style="flex:1;"><small>Tablet</small><input type="number" id="ad_inline_w_tablet" class="text_pole" min="10" max="100" step="1" value="60"></label>
-            <label style="flex:1;"><small>PC</small><input type="number" id="ad_inline_w_pc" class="text_pole" min="10" max="100" step="1" value="45"></label>
-          </div>
-        </div>
-
-        <div class="pbj-modes" id="ad_inline_direct_sub" style="padding-left:0;" hidden>
-          <label class="pbj-field" for="ad_inline_provider">
-            <span class="pbj-field-name">Provider</span>
-            <select id="ad_inline_provider" class="text_pole">
-              ${DIRECT_PROVIDER_OPTIONS}
-            </select>
-          </label>
-          <div class="pbj-field">
-            <div class="pbj-field-head">
-              <label class="pbj-field-name" for="ad_inline_model">Model</label>
-            </div>
-            <input type="text" id="ad_inline_model" class="text_pole" placeholder="e.g. gemini-2.5-flash, gpt-4o-mini">
-          </div>
-          <small class="pbj-desc">Independent from Butter’s Classifier API. Uses the API key already saved in SillyTavern for this provider.</small>
-        </div>
-
-        <div class="pbj-field">
-          <div class="pbj-field-head">
-            <label class="pbj-field-name" for="ad_inline_folder">Image Folder <small class="pbj-jl-member-badge" id="ad_inline_member_badge" hidden></small></label>
-            <span class="pbj-head-btns">
-              <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_folder_info_btn"
-                      title="Show details" aria-label="Show details" aria-expanded="false">
-                <i class="fa-solid fa-circle-info"></i>
-              </button>
-              <button type="button" class="pbj-reset" id="ad_inline_folder_refresh"
-                      title="Refresh folders" aria-label="Refresh">
-                <i class="fa-solid fa-arrows-rotate"></i>
-              </button>
-            </span>
-          </div>
-          <small class="pbj-desc" id="ad_inline_folder_info" hidden style="margin-bottom:4px;">Images in this folder are passed as <code>{{label2}}</code>.</small>
-          <small class="pbj-desc" id="ad_inline_folder_status"></small>
-          <select id="ad_inline_folder" class="text_pole" title="Image set used for inline images"></select>
-        </div>
-
-        <div class="pbj-jl-tpl-editor" id="ad_inline_llm_editor" hidden>
-          <div class="pbj-head pbj-head-row">
-            <span>LLM Prompt</span>
-            <span class="pbj-head-btns">
-              <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_llm_info_btn"
-                      title="Show details" aria-label="Show details" aria-expanded="false">
-                <i class="fa-solid fa-circle-info"></i>
-              </button>
-              <button type="button" class="pbj-reset" id="ad_inline_llm_reset" title="Reset this prompt to default" aria-label="Reset to default">
-                <i class="fa-solid fa-rotate-left"></i>
-              </button>
-            </span>
-          </div>
-          <small class="pbj-desc" id="ad_inline_llm_info" hidden>The instruction sent to the API every time an AI message arrives. The message is split into sections by length (the AI may put an image after any section, including the last one, or answer NONE for a section), and one label is chosen per section so images appear between paragraphs. You can keep several prompts and switch between them with the number tabs; only the selected one is used.</small>
-          <div id="ad_inline_llm_tabs"></div>
-          <div class="pbj-opt pbj-opt-row" id="ad_inline_droplast_row" hidden>
-            <label class="pbj-opt-main" for="ad_inline_droplast">
-              <span class="pbj-opt-title">Remove the last image</span>
-            </label>
-            <span class="pbj-head-btns">
-              <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_droplast_info_btn"
-                      title="Show details" aria-label="Show details" aria-expanded="false">
-                <i class="fa-solid fa-circle-info"></i>
-              </button>
-              <label class="pbj-switch" for="ad_inline_droplast">
-                <input type="checkbox" id="ad_inline_droplast"><span class="pbj-slider"></span>
-              </label>
-            </span>
-          </div>
-          <small class="pbj-desc" id="ad_inline_droplast_desc" hidden>When there are 2 or more images, removes the trailing image attached at the very bottom rather than inserted within the text.</small>
-          <textarea id="ad_inline_llm_prompt" class="text_pole" rows="3"></textarea>
-          <small class="pbj-desc pbj-jl-vars">Available variables: <code>{{label1}}</code>, <code>{{label2}}</code></small>
-        </div>
-
-        <div class="pbj-jl-tpl-editor" id="ad_inline_prompt_editor">
-          <div class="pbj-head pbj-head-row">
-            <span>Inline Prompt</span>
-            <span class="pbj-head-btns">
-              <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_prompt_info_btn"
-                      title="Show details" aria-label="Show details" aria-expanded="false">
-                <i class="fa-solid fa-circle-info"></i>
-              </button>
-              <button type="button" class="pbj-reset" id="ad_inline_reset" title="Reset this prompt to default" aria-label="Reset to default">
-                <i class="fa-solid fa-rotate-left"></i>
-              </button>
-            </span>
-          </div>
-          <small class="pbj-desc" id="ad_inline_prompt_info" hidden>Added to the main AI’s prompt at the bottom of the chat every time it generates a reply. It tells the AI to insert expression tags using labels from your folder (e.g. naturally placed at emotional shifts or at the end, up to 1-2 tags). You can keep several prompts and switch between them with the number tabs; only the selected one is used.</small>
-          <div id="ad_inline_tabs"></div>
-          <textarea id="ad_inline_prompt" class="text_pole" rows="4"></textarea>
-          <small class="pbj-desc pbj-jl-vars">Available variables: <code>{{label1}}</code>, <code>{{label2}}</code></small>
-          <small class="pbj-desc pbj-jl-vars">Keep the tag format <code>[expr:LABEL]</code>.</small>
+        <small class="pbj-desc" id="ad_inline_width_info" hidden>Width of inline images relative to the message text (10–100). Applied by screen size: Phone (≤600px) / Tablet (601–1024px) / PC (&gt;1024px).</small>
+        <div style="display:flex; gap:8px;">
+          <label style="flex:1;"><small>Phone</small><input type="number" id="ad_inline_w_phone" class="text_pole" min="10" max="100" step="1" value="100"></label>
+          <label style="flex:1;"><small>Tablet</small><input type="number" id="ad_inline_w_tablet" class="text_pole" min="10" max="100" step="1" value="60"></label>
+          <label style="flex:1;"><small>PC</small><input type="number" id="ad_inline_w_pc" class="text_pole" min="10" max="100" step="1" value="45"></label>
         </div>
       </div>
     </div>
@@ -1270,19 +1519,12 @@ const BOXES_HTML = `
     <div class="pbj-item">
       <button type="button" id="ad_inline_clear" class="pbj-jl-btn">Remove all inline images in this chat</button>
     </div>
-
-    <small class="pbj-desc pbj-hint">Click to expand: inline expression source, probability, width, folder, prompt.</small>
   </fieldset>
 `;
 
 function bindPanel(wrap) {
     const byId = (id) => wrap.querySelector(`#${id}`);
     const settings = getSettings();
-
-    const sync = () => {
-        const s = getSettings();
-        setDisabled(byId('ad_inline_sub'), !s.adInlineEnabled);
-    };
 
     const bindReveal = (btnId, targetId, focusId = null) => {
         const btn = byId(btnId);
@@ -1304,25 +1546,9 @@ function bindPanel(wrap) {
         el.addEventListener('change', () => {
             getSettings()[key] = el.checked;
             saveSettings();
-            sync();
             after?.();
         });
     };
-
-    for (const box of wrap.querySelectorAll('.pbj-collapsible')) {
-        const head = box.querySelector('.pbj-toggle');
-        const toggle = () => {
-            const collapsed = box.classList.toggle('pbj-collapsed');
-            head.setAttribute('aria-expanded', String(!collapsed));
-        };
-        head.addEventListener('click', toggle);
-        head.addEventListener('keydown', (e) => {
-            if (e.key !== 'Enter' && e.key !== ' ') return;
-            e.preventDefault();
-            toggle();
-        });
-        box.querySelector('.pbj-hint')?.addEventListener('click', toggle);
-    }
 
     const triggerLazyScan = () => {
         setTimeout(() => {
@@ -1371,12 +1597,7 @@ function bindPanel(wrap) {
         });
     };
 
-    bindToggle('ad_inline_enable', 'adInlineEnabled', () => {
-        if (getSettings().adInlineEnabled) refreshInlineFolders();
-        refreshInlinePrompt();
-        renderAllInlineTags();
-    });
-    bindReveal('ad_inline_enable_info_btn', 'ad_inline_enable_info');
+    bindReveal('ad_inline_preview_btn', 'ad_inline_preview_wrap');
     bindReveal('ad_inline_chance_info_btn', 'ad_inline_chance_info');
     bindReveal('ad_inline_width_info_btn', 'ad_inline_width_info');
     bindReveal('ad_inline_folder_info_btn', 'ad_inline_folder_info');
@@ -1392,6 +1613,100 @@ function bindPanel(wrap) {
     byId('ad_inline_folder_refresh').addEventListener('click', () => {
         syncInlineControls();
         refreshInlineFolders(true);
+    });
+
+    byId('ad_inline_folder_add').addEventListener('click', () => {
+        const cur = normalizeFolderList(wrap._adInlineActiveFolders, MAX_REGISTERED_FOLDERS);
+        if (!wrap._adInlineTargetAvatar || cur.length >= MAX_REGISTERED_FOLDERS) return;
+        wrap._adInlinePendingSlot = true;
+        renderInlineFolderSlots(wrap);
+        const selects = wrap.querySelectorAll('#ad_inline_folder_slots select');
+        selects[selects.length - 1]?.focus();
+    });
+
+    const handleInlineFolderApply = async () => {
+        const ch = getPanelTargetChar();
+        const msg = byId('ad_inline_folder_msg');
+        msg.hidden = true;
+        if (!ch) {
+            msg.textContent = isGroupChat()
+                ? 'Please select a group member first.'
+                : 'Please open a character or group chat first.';
+            msg.hidden = false;
+            return;
+        }
+        const input = byId('ad_inline_folder_input');
+        const entries = String(input.value ?? '')
+            .split(',')
+            .map(s => trimSlashes(s.trim()))
+            .filter(Boolean);
+        if (!entries.length) {
+            wrap._adInlinePendingSlot = false;
+            applyInlineFoldersOverride([], false);
+            return;
+        }
+
+        const { baseFolder } = await fetchAllSpriteGroups(ch);
+        const curOwn = normalizeFolderList(wrap._adInlineActiveFolders, MAX_REGISTERED_FOLDERS);
+        const curEff = normalizeFolderList(wrap._adInlineEffectiveFolders, MAX_REGISTERED_FOLDERS);
+        const lastEff = curEff[curEff.length - 1] || baseFolder || '';
+        const curRoot = lastEff.split('/')[0];
+        const foundTargets = [];
+        const notFound = [];
+
+        for (const raw of entries) {
+            const target = raw.includes('/') ? raw : `${curRoot}/${raw}`;
+            const found = await fetchFolderSprites(target);
+            if (found.length) {
+                foundTargets.push(target);
+                const saveKey = target.startsWith(`${baseFolder}/`) ? target.slice(baseFolder.length + 1) : target;
+                addPeanutSubfolder(saveKey);
+                const gs = getSettings();
+                if (!gs.savedSubfolders.includes(target)) gs.savedSubfolders.push(target);
+            } else {
+                notFound.push(target);
+            }
+        }
+
+        if (foundTargets.length) {
+            saveSettings();
+            for (const target of foundTargets) {
+                const cached = spriteListCache.get(safeFolderName(target));
+                if (cached) upsertFolderCacheEntry(target, cached.length);
+            }
+            input.value = '';
+            let nextFolders;
+            if (wrap._adInlinePendingSlot) {
+                nextFolders = normalizeFolderList([...curOwn, ...foundTargets], MAX_REGISTERED_FOLDERS);
+            } else if (foundTargets.length > 1) {
+                nextFolders = normalizeFolderList(foundTargets, MAX_REGISTERED_FOLDERS);
+            } else if (curOwn.length <= 1) {
+                nextFolders = [foundTargets[0]];
+            } else if (curOwn.length < MAX_REGISTERED_FOLDERS) {
+                nextFolders = normalizeFolderList([...curOwn, foundTargets[0]], MAX_REGISTERED_FOLDERS);
+            } else {
+                nextFolders = normalizeFolderList([...curOwn.slice(0, MAX_REGISTERED_FOLDERS - 1), foundTargets[0]], MAX_REGISTERED_FOLDERS);
+            }
+            wrap._adInlinePendingSlot = false;
+            applyInlineFoldersOverride(nextFolders, true);
+        }
+        if (notFound.length) {
+            msg.textContent = `Could not find images in "${notFound.join('", "')}".`;
+            msg.hidden = false;
+        }
+    };
+
+    byId('ad_inline_folder_apply').addEventListener('click', handleInlineFolderApply);
+    byId('ad_inline_folder_input').addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') { ev.preventDefault(); handleInlineFolderApply(); }
+    });
+
+    let previewSearchTimer = null;
+    byId('ad_inline_preview_search').addEventListener('input', () => {
+        clearTimeout(previewSearchTimer);
+        previewSearchTimer = setTimeout(() => {
+            renderInlinePreviewGrid(wrap, wrap._adInlineSprites || [], wrap._adInlineEffectiveFolders || []);
+        }, 150);
     });
 
     byId('ad_inline_source').addEventListener('change', (e) => {
@@ -1423,21 +1738,6 @@ function bindPanel(wrap) {
 
     byId('ad_inline_clear').addEventListener('click', () => { removeAllInlineImages(); });
 
-    byId('ad_inline_folder').addEventListener('change', async (e) => {
-        const ch = getPanelTargetChar();
-        if (!ch) return;
-        const val = String(e.target.value || '');
-        const st = getSettings();
-        if (val) st.adInlineFolders[ch.avatar] = val;
-        else delete st.adInlineFolders[ch.avatar];
-        saveSettings();
-        if (val) { try { await fetchFolderSprites(val); } catch { /* ignore */ } }
-        refreshInlineFolders();
-        await refreshInlinePrompt();
-        renderAllInlineTags();
-    });
-
-    sync();
     syncInlineControls();
     if (isEnabled()) refreshInlineFolders();
 }
@@ -1486,11 +1786,23 @@ export function init() {
         getInlineTagLabel: (mes, availableLabels, ch = null) => {
             if (!isEnabled()) return '';
             const st = getSettings();
-            if (!st.adInlineEnabled || st.adInlineSource !== 'ai' || getInlineFolderOverride(ch)) return '';
+            if (st.adInlineSource !== 'ai') return '';
+            if (ch && !sameFolderLists(getPrimaryFoldersSync(ch), getInlineActiveFoldersSync(ch))) return '';
             const found = parseInlineLabels(mes, availableLabels);
             return found.length ? found[found.length - 1] : '';
         },
         renderInlineTagsById,
+        getFolderHints: () => {
+            const st = getSettings();
+            const folders = [];
+            for (const val of Object.values(st.adInlineFolders || {})) {
+                folders.push(...normalizeFolderList(val, MAX_REGISTERED_FOLDERS));
+            }
+            return {
+                folders,
+                savedSubfolders: st.savedSubfolders || [],
+            };
+        },
         onButterFoldersUpdated: () => {
             inlineLoadTried.clear();
             if (isEnabled()) {
@@ -1526,16 +1838,14 @@ export function init() {
 
     if (isEnabled()) {
         syncCharIfNeeded();
-        if (s.adInlineEnabled) {
-            refreshInlinePrompt().then(renderAllInlineTags).catch((e) => console.error('[PB&J Jelly] inline refresh failed', e));
-        }
+        refreshInlinePrompt().then(renderAllInlineTags).catch((e) => console.error('[PB&J Jelly] inline refresh failed', e));
     }
 
     // 캐릭터 변경 감지 백업 폴링
     setInterval(() => {
         if (!isEnabled() || document.hidden) return;
         mountSettingsPanel();
-        if (syncCharIfNeeded() && getSettings().adInlineEnabled) {
+        if (syncCharIfNeeded()) {
             refreshInlinePrompt().then(renderAllInlineTags).catch((e) => console.error('[PB&J Jelly] inline refresh failed', e));
         }
     }, 2000);
@@ -1555,7 +1865,7 @@ export function init() {
             const isTargetChar = Boolean(targetChar && !isButterCharDisabled(targetChar));
 
             const hasInlineAlready = Boolean(targetMsg?.extra?.inline_label || /\[expr:/i.test(String(targetMsg?.mes || '')));
-            const inlineChancePass = Boolean(st.adInlineEnabled && st.adInlineSource !== 'ai' && !hasInlineAlready && rollInlineChance(st));
+            const inlineChancePass = Boolean(st.adInlineSource !== 'ai' && !hasInlineAlready && rollInlineChance(st));
             if (!inlineChancePass || !isTargetChar) return;
 
             const shouldHold = Boolean(shared.preReveal);
@@ -1622,9 +1932,7 @@ export function init() {
             chatChangeTimer = setTimeout(() => {
                 if (!isEnabled()) return;
                 syncCharIfNeeded();
-                if (getSettings().adInlineEnabled) {
-                    refreshInlinePrompt().then(renderAllInlineTags).catch((e) => console.error('[PB&J Jelly] inline refresh failed', e));
-                }
+                refreshInlinePrompt().then(renderAllInlineTags).catch((e) => console.error('[PB&J Jelly] inline refresh failed', e));
             }, 50);
         });
     }
@@ -1658,8 +1966,6 @@ export function init() {
     if (chatEl) {
         new MutationObserver((mutations) => {
             if (!isEnabled()) return;
-            const st = getSettings();
-            if (!st.adInlineEnabled) return;
             const addedMes = [];
             for (let i = 0; i < mutations.length; i++) {
                 const nodes = mutations[i].addedNodes;
@@ -1693,9 +1999,7 @@ export function init() {
         if (e.detail.enabled) {
             lastCharKey = null;
             syncCharIfNeeded();
-            if (getSettings().adInlineEnabled) {
-                refreshInlinePrompt().then(renderAllInlineTags).catch((err) => console.error('[PB&J Jelly] inline refresh failed', err));
-            }
+            refreshInlinePrompt().then(renderAllInlineTags).catch((err) => console.error('[PB&J Jelly] inline refresh failed', err));
         } else {
             clearMessageHolds('jelly');
             refreshInlinePrompt();

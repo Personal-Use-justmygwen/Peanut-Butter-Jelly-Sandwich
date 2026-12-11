@@ -1,9 +1,8 @@
-// crust.js - Crust (Misc Tools: Variables & Injections 관리 + 채팅 스크롤 보조)
+// crust.js - Crust (Misc Tools: Variables & Injections 관리)
 // 하는 일:
 //   1) Chat Variables (chat_metadata.variables) 조회 · 추가 · 수정 · 삭제
 //   2) Global Variables (extension_settings.variables.global) 조회 · 추가 · 수정 · 삭제
 //   3) Chat Prompt Injections (chat_metadata.script_injects + setExtensionPrompt) 조회 · 추가 · 수정 · 삭제
-//   4) Auto-scroll on chat open only (채팅 입장 시만 맨 아래로 스크롤, 생성 중엔 자동 스크롤 차단)
 // 설정 키: getAllSettings().crust
 // 의존: settings.js
 
@@ -16,23 +15,15 @@ import {
     saveSettingsDebounced,
 } from '../../../../../script.js';
 import { Popup, POPUP_TYPE, POPUP_RESULT } from '../../../../popup.js';
-import { getAllSettings, saveSettings } from './settings.js';
+import { getAllSettings } from './settings.js';
 
 const KEY = 'crust';
 const INJECT_PREFIX = 'script_inject_';
 
-const DEFAULTS = {
-    scrollOnChatLoadOnly: false,
-};
-
 function getSettings() {
     const pantry = getAllSettings();
     if (!pantry[KEY]) pantry[KEY] = {};
-    const s = pantry[KEY];
-    for (const [k, v] of Object.entries(DEFAULTS)) {
-        if (s[k] === undefined) s[k] = v;
-    }
-    return s;
+    return pantry[KEY];
 }
 
 const isEnabled = () => !!getSettings().enabled;
@@ -291,82 +282,11 @@ async function openInjectModal({ title, initialId = '', initial = {} }) {
     };
 }
 
-/* ---------- 3. 채팅 스크롤 제어 (채팅 입장 시만 하단 이동, 생성 중엔 차단) ---------- */
-
-let cancelScrollWatch = null;
-let savedAutoScroll = null;
-let restoreScrollTimer = null;
-
-function scrollChatToBottomOnOpen() {
-    cancelScrollWatch?.();
-    if (!isEnabled() || !getSettings().scrollOnChatLoadOnly) return;
-    const chatEl = document.getElementById('chat');
-    if (!chatEl) return;
-
-    let stopped = false;
-    let t1 = null;
-    let t2 = null;
-    const stop = () => {
-        if (stopped) return;
-        stopped = true;
-        clearTimeout(t1);
-        clearTimeout(t2);
-        chatEl.removeEventListener('wheel', stop);
-        chatEl.removeEventListener('touchstart', stop);
-        chatEl.removeEventListener('pointerdown', stop);
-        if (cancelScrollWatch === stop) cancelScrollWatch = null;
-    };
-    cancelScrollWatch = stop;
-
-    chatEl.addEventListener('wheel', stop, { passive: true });
-    chatEl.addEventListener('touchstart', stop, { passive: true });
-    chatEl.addEventListener('pointerdown', stop, { passive: true });
-
-    const jump = () => {
-        if (stopped || !isEnabled() || !getSettings().scrollOnChatLoadOnly) return;
-        chatEl.scrollTop = chatEl.scrollHeight;
-    };
-
-    requestAnimationFrame(jump);
-    t1 = setTimeout(jump, 120);
-    t2 = setTimeout(() => { jump(); stop(); }, 350);
-}
-
-function suppressAutoScrollForGeneration() {
-    if (!isEnabled() || !getSettings().scrollOnChatLoadOnly) return;
-    clearTimeout(restoreScrollTimer);
-    restoreScrollTimer = null;
-
-    const pu = ctx().powerUserSettings;
-    if (!pu) return;
-    if (savedAutoScroll === null && pu.auto_scroll_chat_to_bottom) {
-        savedAutoScroll = true;
-        pu.auto_scroll_chat_to_bottom = false;
-    }
-}
-
-function restoreAutoScroll(immediate = false) {
-    clearTimeout(restoreScrollTimer);
-    restoreScrollTimer = null;
-    if (savedAutoScroll === null) return;
-
-    const apply = () => {
-        const pu = ctx().powerUserSettings;
-        if (pu && savedAutoScroll !== null) {
-            pu.auto_scroll_chat_to_bottom = savedAutoScroll;
-        }
-        savedAutoScroll = null;
-    };
-
-    if (immediate) apply();
-    else restoreScrollTimer = setTimeout(apply, 150);
-}
-
-/* ---------- 4. 설정 UI ---------- */
+/* ---------- 3. 설정 UI ---------- */
 
 const BOXES_HTML = `
-<fieldset class="pbj-box pbj-collapsible pbj-collapsed">
-    <legend class="pbj-toggle" tabindex="0" role="button" aria-expanded="false">
+<fieldset class="pbj-box pbj-collapsible">
+    <legend class="pbj-toggle" tabindex="0" role="button" aria-expanded="true">
         <i class="fa-solid fa-wrench"></i>Variables &amp; Injections<i class="fa-solid fa-chevron-right pbj-chevron"></i>
     </legend>
     <div class="pbj-item">
@@ -420,17 +340,6 @@ const BOXES_HTML = `
         </div>
     </div>
     <small class="pbj-desc pbj-hint">Click to expand: inspect &amp; edit chat/global variables and prompt injections.</small>
-</fieldset>
-
-<fieldset class="pbj-box">
-    <legend><i class="fa-solid fa-arrows-down-to-line"></i>Chat Scroll</legend>
-    <div class="pbj-item">
-        <label class="pbj-opt" for="pbj_cr_scroll_load_only">
-            <span class="pbj-opt-title">Auto-scroll on chat open only</span>
-            <span class="pbj-switch"><input type="checkbox" id="pbj_cr_scroll_load_only"><span class="pbj-slider"></span></span>
-        </label>
-        <small class="pbj-desc">Scrolls to the latest message when opening a chat, without auto-scrolling during response generation.</small>
-    </div>
 </fieldset>`;
 
 // 행 하나를 만든다. 클릭/키보드 처리는 bindList()가 목록 단위로 위임 처리한다 (행마다 리스너를 달지 않음)
@@ -827,7 +736,7 @@ function bindPanel(wrap) {
         const cur = getGlobalVars();
         const count = Object.keys(cur).length;
         if (!count) return;
-        if (!(await confirmAction('Clear All Global Variables', `Delete all ${count} global variable(s)?`, 'Clear all'))) return;
+        if (!(await confirmAction('Clear All Global Variables', `Delete all ${count} global variable(s)?\n\nWarning: Global variables are shared across all chats, Quick Replies, and other extensions. This cannot be undone.`, 'Clear all'))) return;
         if (extension_settings.variables) extension_settings.variables.global = {};
         saveSettingsDebounced();
         renderNow('gv');
@@ -875,18 +784,6 @@ function bindPanel(wrap) {
         head.addEventListener('click', toggle);
         head.addEventListener('keydown', (e) => activateOnKey(e, toggle));
         box.querySelector('.pbj-hint')?.addEventListener('click', toggle);
-    }
-
-    // 채팅 스크롤 토글
-    const scrollToggle = byId('pbj_cr_scroll_load_only');
-    if (scrollToggle) {
-        scrollToggle.checked = !!getSettings().scrollOnChatLoadOnly;
-        scrollToggle.addEventListener('change', () => {
-            const on = scrollToggle.checked;
-            getSettings().scrollOnChatLoadOnly = on;
-            saveSettings();
-            if (!on) restoreAutoScroll(true);
-        });
     }
 
     // 패널이 실제로 보이는 동안에만(isActive) 폴링 타이머 가동 (접히거나 숨겨지면 즉시 해제)
@@ -968,30 +865,14 @@ export function init() {
         refreshAllFn?.();
     };
     const onChatChange = () => {
-        restoreAutoScroll(true);
         if (!isEnabled()) return;
-        if (getSettings().scrollOnChatLoadOnly) scrollChatToBottomOnOpen();
         refreshAllFn?.();
         setTimeout(() => { if (isEnabled()) refreshAllFn?.(); }, 300); // 채팅 로딩 직후 metadata 반영 지연 대비
     };
-    // 생성 중 페이지를 떠나도 사용자의 auto-scroll 설정이 꺼진 채 저장되지 않도록 복구
-    window.addEventListener('pagehide', () => restoreAutoScroll(true));
-
-    const onGenStart = () => {
-        if (!isEnabled()) return;
-        suppressAutoScrollForGeneration();
-    };
-    const onGenEnd = () => {
-        restoreAutoScroll(false);
-        if (!isEnabled()) return;
-        refreshAllFn?.();
-    };
 
     if (event_types.CHAT_CHANGED) eventSource.on(event_types.CHAT_CHANGED, onChatChange);
-    if (event_types.GENERATION_STARTED) eventSource.on(event_types.GENERATION_STARTED, onGenStart);
-    if (event_types.GENERATION_AFTER_COMMANDS) eventSource.on(event_types.GENERATION_AFTER_COMMANDS, onGenStart);
-    if (event_types.GENERATION_ENDED) eventSource.on(event_types.GENERATION_ENDED, onGenEnd);
-    if (event_types.GENERATION_STOPPED) eventSource.on(event_types.GENERATION_STOPPED, onGenEnd);
+    if (event_types.GENERATION_ENDED) eventSource.on(event_types.GENERATION_ENDED, onChange);
+    if (event_types.GENERATION_STOPPED) eventSource.on(event_types.GENERATION_STOPPED, onChange);
 
     for (const name of [
         'MESSAGE_RECEIVED', 'MESSAGE_SENT', 'MESSAGE_SWIPED', 'MESSAGE_EDITED', 'MESSAGE_DELETED',
@@ -1006,14 +887,7 @@ export function init() {
             syncPollFn?.();
             refreshAllFn?.(true);
         } else {
-            cancelScrollWatch?.();
-            restoreAutoScroll(true);
             syncPollFn?.();
         }
     });
-
-    // 확장 로드 시 이미 채팅이 열려 있다면 1회 하단 이동
-    if (isEnabled() && getSettings().scrollOnChatLoadOnly && hasChat()) {
-        scrollChatToBottomOnOpen();
-    }
 }

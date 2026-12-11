@@ -26,6 +26,7 @@ import {
     hasAppliedCustomImg,
     isButterHolding,
     isCharMessage,
+    isElVisible,
     isGroupChat,
     registerPeanutBridge,
     resolveMessageChar,
@@ -102,13 +103,15 @@ function readExportBackup() {
 }
 
 function saveExportBackup(avatar, json) {
-    if (!avatar || typeof json !== 'string') return;
+    if (!avatar || typeof json !== 'string') return false;
     try {
         const map = readExportBackup();
         map[avatar] = json;
         localStorage.setItem(EXPORT_BACKUP_KEY, JSON.stringify(map));
+        return true;
     } catch (e) {
         console.error('[PB&J Peanut] failed to write export backup', e);
+        return false;
     }
 }
 
@@ -304,7 +307,7 @@ function editedChar() {
     if (c) return c;
     if (!isGroupChat()) return null;
     const descEl = document.getElementById('description_textarea');
-    if (!descEl || descEl.offsetParent === null) return null;
+    if (!isElVisible(descEl)) return null;
     const ctx = getContext();
     const chars = Array.isArray(ctx.characters) ? ctx.characters : [];
     if (!chars.length) return null;
@@ -1334,7 +1337,7 @@ const BOXES_HTML = `
           </label>
         </span>
       </div>
-      <small class="pbj-desc" id="pbj_pn_export_info" hidden>The card’s main description is always exported as the Original. When this is on, your Alter Descriptions are saved in the card as well, but they only work for users who have Alter Descriptions (or PB&amp;J Sandwich Peanut) installed.</small>
+      <small class="pbj-desc" id="pbj_pn_export_info" hidden>The card’s main description is always exported as the Original. When this is on, your Alter Descriptions are saved in the card as well, but they only work for users who have PB&amp;J Sandwich installed.</small>
     </div>
   </fieldset>
 `;
@@ -1667,6 +1670,10 @@ export function init() {
         typeTimer = setTimeout(() => {
             if (!isEnabled() || key !== stateKey || editedChar()?.ch.avatar !== key || !state) return;
             syncText();
+            const ch = editedChar()?.ch;
+            const hasExistingMeta = Boolean(ch?.data?.extensions?.[CARD_EXT_KEY]);
+            const hasAlterData = state.slots.length > 1 || Boolean(state.slots[0]?.avatar) || (Array.isArray(state.subfolders) && state.subfolders.length > 0);
+            if (!hasExistingMeta && !hasAlterData) return;
             persist();
         }, TYPE_DEBOUNCE_MS);
     }, true);
@@ -1734,7 +1741,9 @@ export function init() {
         let overwroteDisk = false;
         try {
             await flushPendingPersists(exportKey);
-            saveExportBackup(exportKey, backupJson);
+            if (!saveExportBackup(exportKey, backupJson)) {
+                throw new Error('Could not save local backup before export (localStorage unavailable or full). Export aborted to protect your Alter Descriptions.');
+            }
 
             const prepRes = await fetch('/api/characters/merge-attributes', {
                 method: 'POST',

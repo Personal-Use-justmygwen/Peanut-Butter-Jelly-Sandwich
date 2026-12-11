@@ -11,6 +11,7 @@ import { getAllSettings, saveSettings } from './settings.js';
 import {
     DIRECT_PROVIDER_OPTIONS,
     GENERATE_RAW_TIMEOUT_MS,
+    MAX_REGISTERED_FOLDERS,
     addMessageHold,
     addPeanutSubfolder,
     applyChatAvatars,
@@ -24,6 +25,7 @@ import {
     escapeHtml,
     fetchAllSpriteGroups,
     fetchFolderSprites,
+    fetchMultiFolderSprites,
     fetchWithTimeout,
     fillSelect,
     findBaseFolder,
@@ -35,13 +37,16 @@ import {
     getProviderDefaultModel,
     invalidateFolderCache,
     isCharMessage,
+    isElVisible,
     isGroupChat,
     isImagePreloaded,
     isMessageHeld,
     isSlashMade,
+    normalizeFolderList,
     notifyJellyCharToggle,
     notifyJellyFoldersUpdated,
     notifyJellyRenderById,
+    openSpriteActionModal,
     plainMessageText,
     preloadImage,
     registerButterBridge,
@@ -51,6 +56,7 @@ import {
     safeDecode,
     safeFolderName,
     saveChatSoon,
+    spriteFileInfo,
     spriteListCache,
     stripExtension,
     toZoomSafePath,
@@ -134,13 +140,6 @@ function getSettings() {
 const isEnabled = () => !!getSettings().enabled;
 
 /* ---------- 헬퍼 ---------- */
-
-function spriteFileInfo(sprite) {
-    const fileName = safeDecode((sprite.path || '').split('?')[0].split('/').pop() || '');
-    const baseName = stripExtension(fileName) || sprite.label;
-    const ext = fileName.includes('.') ? fileName.slice(fileName.lastIndexOf('.')) : '.png';
-    return { fileName, baseName, ext };
-}
 
 function promptName(kind, i) {
     const set = PROMPT_SETS[kind];
@@ -437,15 +436,26 @@ function getPanelWrap() {
     return document.getElementById(`pbj-${KEY}-settings`);
 }
 
-function getActiveFolderForChar(ch = null) {
+function getSavedFoldersForChar(ch) {
+    if (!ch?.avatar) return [];
+    return normalizeFolderList(getSettings().adFolders?.[ch.avatar], MAX_REGISTERED_FOLDERS);
+}
+
+function getActiveFoldersForChar(ch = null) {
     const target = ch || getPanelTargetChar();
-    if (!target) return '';
+    if (!target) return [];
+    const saved = getSavedFoldersForChar(target);
+    if (saved.length) return saved;
     const wrap = getPanelWrap();
     const samePanel = wrap?._adTargetAvatar === target.avatar;
-    return getSettings().adFolders[target.avatar]
-        || (samePanel ? wrap?._adActiveFolder : '')
-        || baseFolderByAvatar.get(target.avatar)
-        || '';
+    const panelFolders = samePanel ? normalizeFolderList(wrap?._adActiveFolders, MAX_REGISTERED_FOLDERS) : [];
+    if (panelFolders.length) return panelFolders;
+    const base = baseFolderByAvatar.get(target.avatar);
+    return base ? [base] : [];
+}
+
+function getActiveFolderForChar(ch = null) {
+    return getActiveFoldersForChar(ch)[0] || '';
 }
 
 const adClassifyPending = new WeakSet();
@@ -460,14 +470,17 @@ async function classifyAndStampIndependent(msgId, deferApply = false) {
 
     adClassifyPending.add(m);
     try {
-        let activeFolder = getActiveFolderForChar(ch);
-        if (!activeFolder) {
-            activeFolder = (await findBaseFolder(ch)).baseFolder;
-            if (activeFolder) baseFolderByAvatar.set(ch.avatar, activeFolder);
+        let activeFolders = getActiveFoldersForChar(ch);
+        if (!activeFolders.length) {
+            const base = (await findBaseFolder(ch)).baseFolder;
+            if (base) {
+                baseFolderByAvatar.set(ch.avatar, base);
+                activeFolders = [base];
+            }
         }
-        if (!activeFolder) return;
+        if (!activeFolders.length) return;
 
-        const sprites = await fetchFolderSprites(activeFolder);
+        const sprites = await fetchMultiFolderSprites(activeFolders);
         if (!sprites.length) return;
 
         let text = plainMessageText(m);
@@ -564,8 +577,7 @@ async function classifyAndStampIndependent(msgId, deferApply = false) {
 let ceRefreshToken = 0;
 
 function isSettingsPanelOpen() {
-    const wrap = getPanelWrap();
-    return Boolean(wrap && wrap.offsetParent !== null);
+    return isElVisible(getPanelWrap());
 }
 
 function setDisabled(box, off) {
@@ -574,30 +586,118 @@ function setDisabled(box, off) {
     for (const f of box.querySelectorAll('input, textarea, select, button')) f.disabled = off;
 }
 
-function renderFolderDropdown(wrap) {
-    const allSelect = wrap.querySelector('#ad_ce_all_folders');
-    const searchEl = wrap.querySelector('#ad_ce_folder_input');
-    if (!allSelect) return;
+function renderFolderSlots(wrap) {
+    const host = wrap.querySelector('#ad_ce_folder_slots');
+    const addBtn = wrap.querySelector('#ad_ce_folder_add');
+    const countEl = wrap.querySelector('#ad_ce_folder_count');
+    if (!host) return;
 
     const allOpts = wrap._adFolderOptions || [];
-    const activeFolder = wrap._adActiveFolder || '';
-    const q = String(searchEl?.value ?? '').trim().toLowerCase();
-    const filtered = q
-        ? allOpts.filter(([val, label]) => val.toLowerCase().includes(q) || label.toLowerCase().includes(q))
-        : allOpts;
+    const activeFolders = normalizeFolderList(wrap._adActiveFolders, MAX_REGISTERED_FOLDERS);
+    const hasTarget = Boolean(wrap._adTargetAvatar);
+    const extraEmpty = hasTarget && Boolean(wrap._adPendingSlot) && activeFolders.length < MAX_REGISTERED_FOLDERS;
+    const slotValues = !hasTarget
+        ? ['']
+        : (extraEmpty ? [...activeFolders, ''] : (activeFolders.length ? activeFolders : ['']));
 
-    if (!filtered.length) {
-        const emptyLabel = q ? `No results for "${q}". Press Enter or the button to search subfolders.` : 'No folders available';
-        fillSelect(allSelect, [['', emptyLabel]]);
-        return;
-    }
-    fillSelect(allSelect, filtered);
-    if (filtered.some(([val]) => val === activeFolder)) {
-        allSelect.value = activeFolder;
+    host.replaceChildren();
+    slotValues.forEach((val, idx) => {
+        const row = document.createElement('div');
+        row.className = 'pbj-bt-folder-slot';
+
+        if (slotValues.length > 1) {
+            const num = document.createElement('span');
+            num.className = 'pbj-bt-slot-num';
+            num.textContent = String(idx + 1);
+            row.append(num);
+        }
+
+        const select = document.createElement('select');
+        select.className = 'text_pole pbj-bt-folder-select';
+        select.title = `Image folder ${idx + 1}`;
+        select.disabled = !hasTarget;
+
+        const otherSelected = new Set(activeFolders.filter((_, i) => i !== idx));
+        const opts = [];
+        if (!hasTarget) {
+            opts.push(...(allOpts.length ? allOpts : [['', 'Please open a chat first']]));
+        } else {
+            if (!val) opts.push(['', 'Select a folder...']);
+            for (const [optVal, optLabel] of allOpts) {
+                opts.push([optVal, optLabel]);
+            }
+            if (val && !opts.some(([v]) => v === val)) {
+                opts.push([val, `📁 ${val}`]);
+            }
+        }
+        fillSelect(select, opts, val);
+        if (hasTarget) {
+            for (const opt of select.options) {
+                if (opt.value && otherSelected.has(opt.value)) opt.disabled = true;
+            }
+        }
+
+        select.addEventListener('change', (e) => {
+            const newVal = String(e.target.value || '');
+            const next = [...activeFolders];
+            if (idx < next.length) {
+                if (newVal) next[idx] = newVal;
+                else next.splice(idx, 1);
+            } else if (newVal) {
+                next.push(newVal);
+            }
+            wrap._adPendingSlot = false;
+            applyCeFoldersOverride(next, true);
+        });
+        row.append(select);
+
+        if (hasTarget && val.includes('/')) {
+            const upBtn = document.createElement('button');
+            upBtn.type = 'button';
+            upBtn.className = 'pbj-bt-icon-btn';
+            upBtn.title = 'Go to parent folder';
+            upBtn.setAttribute('aria-label', 'Go to parent folder');
+            upBtn.innerHTML = '<i class="fa-solid fa-arrow-up"></i>';
+            upBtn.addEventListener('click', () => {
+                const parent = val.split('/')[0];
+                const next = [...activeFolders];
+                next[idx] = parent;
+                wrap._adPendingSlot = false;
+                applyCeFoldersOverride(next, true);
+            });
+            row.append(upBtn);
+        }
+
+        if (hasTarget && slotValues.length > 1) {
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'pbj-bt-icon-btn pbj-bt-slot-del';
+            delBtn.title = 'Remove folder';
+            delBtn.setAttribute('aria-label', 'Remove folder');
+            delBtn.innerHTML = '<i class="fa-solid fa-xmark"></i>';
+            delBtn.addEventListener('click', () => {
+                if (idx >= activeFolders.length) {
+                    wrap._adPendingSlot = false;
+                    renderFolderSlots(wrap);
+                } else {
+                    const next = activeFolders.filter((_, i) => i !== idx);
+                    wrap._adPendingSlot = false;
+                    applyCeFoldersOverride(next, true);
+                }
+            });
+            row.append(delBtn);
+        }
+
+        host.append(row);
+    });
+
+    if (countEl) countEl.textContent = String(hasTarget ? activeFolders.length : 0);
+    if (addBtn) {
+        addBtn.disabled = !hasTarget || activeFolders.length >= MAX_REGISTERED_FOLDERS || extraEmpty;
     }
 }
 
-function applyCeFolderOverride(folderPath, openPreview = false) {
+function applyCeFoldersOverride(folderPaths, openPreview = false) {
     const wrap = getPanelWrap();
     if (openPreview && wrap) {
         const previewWrap = wrap.querySelector('#ad_ce_preview_wrap');
@@ -611,16 +711,21 @@ function applyCeFolderOverride(folderPath, openPreview = false) {
 
     const s = getSettings();
     const ch = getPanelTargetChar();
+    const list = normalizeFolderList(folderPaths, MAX_REGISTERED_FOLDERS);
     if (ch) {
-        if (folderPath) s.adFolders[ch.avatar] = folderPath;
-        else delete s.adFolders[ch.avatar];
+        const base = baseFolderByAvatar.get(ch.avatar) || getBaseFolderCandidates(ch).roots[0] || '';
+        if (!list.length || (list.length === 1 && list[0] === base)) {
+            delete s.adFolders[ch.avatar];
+        } else {
+            s.adFolders[ch.avatar] = list;
+        }
         saveSettings();
     }
     refreshCeFolderAndFallback();
     notifyJellyFoldersUpdated();
 }
 
-function renderCePreviewGrid(wrap, sprites, activeFolder = '') {
+function renderCePreviewGrid(wrap, sprites, activeFolders = []) {
     const grid = wrap.querySelector('#ad_ce_preview_grid');
     const btn = wrap.querySelector('#ad_ce_preview_btn');
     const searchEl = wrap.querySelector('#ad_ce_preview_search');
@@ -628,11 +733,14 @@ function renderCePreviewGrid(wrap, sprites, activeFolder = '') {
     btn.title = `View images in folder (${sprites.length})`;
     btn.setAttribute('aria-label', btn.title);
 
+    const folders = Array.isArray(activeFolders) ? activeFolders : (activeFolders ? [activeFolders] : []);
+    const multiFolder = folders.length > 1;
+
     const q = String(searchEl?.value ?? '').trim().toLowerCase();
     const filtered = q
         ? sprites.filter(s => {
             const fn = spriteFileInfo(s).fileName.toLowerCase();
-            return fn.includes(q) || (s.label || '').toLowerCase().includes(q);
+            return fn.includes(q) || (s.label || '').toLowerCase().includes(q) || (s.folder || '').toLowerCase().includes(q);
         })
         : sprites;
 
@@ -643,204 +751,27 @@ function renderCePreviewGrid(wrap, sprites, activeFolder = '') {
         empty.style.gridColumn = '1 / -1';
         empty.textContent = q
             ? `No images match "${q}".`
-            : 'There are no image files directly in this folder. Please check whether they are in a subfolder.';
+            : 'There are no image files directly in the selected folder(s). Please check whether they are in a subfolder.';
         grid.append(empty);
         return;
     }
     for (const s of filtered) {
         const fileName = safeDecode((s.path || '').split('?')[0].split('/').pop() || s.label);
+        const targetFolder = s.folder || folders[0] || '';
         const cell = document.createElement('div');
         cell.className = 'pbj-bt-preview-cell';
-        cell.title = `${fileName}\nClick to rename or delete`;
+        cell.title = multiFolder && targetFolder
+            ? `[${targetFolder}] ${fileName}\nClick to rename or delete`
+            : `${fileName}\nClick to rename or delete`;
         const img = document.createElement('img');
         img.src = s.path;
         img.loading = 'lazy';
         const span = document.createElement('span');
         span.textContent = s.label || fileName;
         cell.append(img, span);
-        cell.addEventListener('click', () => openSpriteActionModal(activeFolder, s));
+        cell.addEventListener('click', () => openSpriteActionModal(targetFolder, s, () => refreshCeFolderAndFallback(false)));
         grid.append(cell);
     }
-}
-
-async function deleteSpriteFile(folderName, sprite) {
-    const safeFolder = safeFolderName(folderName);
-    if (!safeFolder) throw new Error('Invalid folder name.');
-    const { baseName: spriteName } = spriteFileInfo(sprite);
-    const r = await fetch('/api/sprites/delete', {
-        method: 'POST',
-        headers: getContext().getRequestHeaders(),
-        body: JSON.stringify({ name: safeFolder, label: sprite.rawLabel ?? sprite.label, spriteName }),
-    });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-}
-
-async function renameSpriteFile(folderName, sprite, newBaseName) {
-    const safeFolder = safeFolderName(folderName);
-    if (!safeFolder) throw new Error('Invalid folder name.');
-    const { baseName: oldBaseName, ext } = spriteFileInfo(sprite);
-    const cleanNew = newBaseName.trim().replace(/[\\/:*?"<>|]/g, '');
-    if (!cleanNew) throw new Error('Please enter a new name.');
-    if (cleanNew === oldBaseName) return false;
-
-    if (cleanNew.toLowerCase() === oldBaseName.toLowerCase()) {
-        throw new Error('Changing only letter case is not supported directly. Please rename to a different name first.');
-    }
-
-    const existing = await fetchFolderSprites(safeFolder, true);
-    const newLower = cleanNew.toLowerCase();
-    const conflict = existing.some((sp) => {
-        const spBase = spriteFileInfo(sp).baseName || '';
-        return spBase.toLowerCase() === newLower && sp.path !== sprite.path;
-    });
-    if (conflict) {
-        throw new Error(`An image named "${cleanNew}" already exists in this folder.`);
-    }
-
-    const imgRes = await fetch(sprite.path, { cache: 'no-cache' });
-    if (!imgRes.ok) throw new Error('Could not load the original image.');
-    const blob = await imgRes.blob();
-    const file = new File([blob], cleanNew + ext, { type: blob.type || 'image/png' });
-    const newLabel = cleanNew.toLowerCase().match(/^(.+?)(?:[-.].*?)?$/)?.[1] || cleanNew.toLowerCase();
-
-    const formData = new FormData();
-    formData.append('name', safeFolder);
-    formData.append('label', newLabel);
-    formData.append('spriteName', cleanNew);
-    formData.append('avatar', file);
-
-    const headers = getContext().getRequestHeaders({ omitContentType: true });
-    delete headers['Content-Type'];
-    const upRes = await fetch('/api/sprites/upload', {
-        method: 'POST',
-        headers,
-        body: formData,
-    });
-    if (!upRes.ok) throw new Error(`Upload failed (HTTP ${upRes.status})`);
-
-    await deleteSpriteFile(safeFolder, sprite);
-    return true;
-}
-
-function openSpriteActionModal(folderName, sprite) {
-    document.getElementById('ad_sprite_modal')?.remove();
-
-    const { fileName, baseName, ext } = spriteFileInfo(sprite);
-
-    const overlay = document.createElement('div');
-    overlay.id = 'ad_sprite_modal';
-
-    const box = document.createElement('div');
-    box.className = 'ad-modal-box';
-
-    const preview = document.createElement('div');
-    preview.className = 'ad-modal-preview';
-    const img = document.createElement('img');
-    img.src = sprite.path;
-    const meta = document.createElement('div');
-    meta.className = 'ad-modal-meta';
-    meta.textContent = `${folderName} / ${fileName}`;
-    preview.append(img, meta);
-
-    const field = document.createElement('label');
-    field.className = 'pbj-field';
-    field.style.marginTop = '0';
-    const fname = document.createElement('span');
-    fname.className = 'pbj-field-name';
-    fname.textContent = `Image name (without ${ext})`;
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.className = 'text_pole';
-    input.value = baseName;
-    field.append(fname, input);
-
-    const msg = document.createElement('small');
-    msg.className = 'pbj-desc pbj-warn';
-    msg.hidden = true;
-
-    const actions = document.createElement('div');
-    actions.className = 'ad-modal-actions';
-
-    const delBtn = document.createElement('button');
-    delBtn.type = 'button';
-    delBtn.className = 'menu_button ad-modal-btn';
-    delBtn.textContent = 'Delete';
-
-    const rightBtns = document.createElement('div');
-    rightBtns.className = 'ad-modal-actions-right';
-
-    const cancelBtn = document.createElement('button');
-    cancelBtn.type = 'button';
-    cancelBtn.className = 'menu_button ad-modal-btn';
-    cancelBtn.textContent = 'Close';
-
-    const saveBtn = document.createElement('button');
-    saveBtn.type = 'button';
-    saveBtn.className = 'menu_button ad-modal-btn ad-modal-btn-primary';
-    saveBtn.textContent = 'Rename';
-
-    rightBtns.append(cancelBtn, saveBtn);
-    actions.append(delBtn, rightBtns);
-    box.append(preview, field, msg, actions);
-    overlay.append(box);
-
-    const close = () => {
-        document.removeEventListener('keydown', onKey);
-        overlay.remove();
-    };
-    const onKey = (ev) => { if (ev.key === 'Escape') close(); };
-    document.addEventListener('keydown', onKey);
-    overlay.addEventListener('click', (ev) => { if (ev.target === overlay) close(); });
-    cancelBtn.addEventListener('click', close);
-
-    const afterChange = () => {
-        setTimeout(async () => {
-            await invalidateFolderCache(folderName);
-            refreshCeFolderAndFallback(false);
-        }, 200);
-    };
-
-    const doRename = async () => {
-        msg.hidden = true;
-        saveBtn.disabled = true;
-        try {
-            const changed = await renameSpriteFile(folderName, sprite, input.value);
-            if (changed) {
-                toastr?.success?.(`Renamed to "${escapeHtml(input.value.trim() + ext)}".`);
-                afterChange();
-            }
-            close();
-        } catch (err) {
-            msg.textContent = err?.message || 'Failed to rename the image.';
-            msg.hidden = false;
-            saveBtn.disabled = false;
-        }
-    };
-
-    saveBtn.addEventListener('click', doRename);
-    input.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Enter') { ev.preventDefault(); doRename(); }
-    });
-
-    delBtn.addEventListener('click', async () => {
-        if (!confirm(`Delete "${fileName}"? This cannot be undone.`)) return;
-        msg.hidden = true;
-        delBtn.disabled = true;
-        try {
-            await deleteSpriteFile(folderName, sprite);
-            toastr?.success?.(`Deleted "${escapeHtml(fileName)}".`);
-            afterChange();
-            close();
-        } catch (err) {
-            msg.textContent = err?.message || 'Failed to delete the image.';
-            msg.hidden = false;
-            delBtn.disabled = false;
-        }
-    });
-
-    document.body.append(overlay);
-    input.focus();
-    input.select();
 }
 
 function renderGroupMemberPicker(wrap) {
@@ -877,7 +808,8 @@ function renderGroupMemberPicker(wrap) {
         btn.className = 'pbj-bt-member-chip';
         if (active) btn.classList.add('pbj-bt-member-active');
         if (disabled) btn.classList.add('pbj-bt-member-off');
-        const folderHint = s.adFolders[ch.avatar] ? ` (${s.adFolders[ch.avatar]})` : '';
+        const savedFolders = getSavedFoldersForChar(ch);
+        const folderHint = savedFolders.length ? ` (${savedFolders.join(', ')})` : '';
         btn.title = `${ch.name}${folderHint}${disabled ? ' [Off]' : ''}`;
 
         const img = document.createElement('img');
@@ -897,6 +829,7 @@ function renderGroupMemberPicker(wrap) {
         btn.addEventListener('click', () => {
             if (selectedGroupAvatar === ch.avatar) return;
             selectedGroupAvatar = ch.avatar;
+            wrap._adPendingSlot = false;
             refreshCeFolderAndFallback();
         });
         listEl.append(btn);
@@ -924,23 +857,22 @@ async function refreshCeFolderAndFallback(forceScan = false) {
 
     const ch = getPanelTargetChar();
     const statusEl = wrap.querySelector('#ad_ce_folder_status');
-    const upBtn = wrap.querySelector('#ad_ce_folder_up');
     const inputEl = wrap.querySelector('#ad_ce_folder_input');
     const fallbackEl = wrap.querySelector('#ad_ce_fallback');
     const curFallbackVal = getCharFallback(ch);
 
     if (!ch) {
-        upBtn.hidden = true;
         const msg = isGroupChat()
             ? 'Add members to this group chat to configure their expression folders.'
             : 'Open a character or group chat to load folders and images.';
         statusEl.textContent = msg;
         wrap._adFolderOptions = [['', isGroupChat() ? 'No group members found' : 'Please open a chat first']];
         wrap._adSprites = [];
-        wrap._adActiveFolder = '';
+        wrap._adActiveFolders = [];
         wrap._adTargetAvatar = null;
-        renderFolderDropdown(wrap);
-        renderCePreviewGrid(wrap, [], '');
+        wrap._adPendingSlot = false;
+        renderFolderSlots(wrap);
+        renderCePreviewGrid(wrap, [], []);
         const opts = [['#none', '[ None ]']];
         if (curFallbackVal && curFallbackVal !== '#none' && curFallbackVal !== '#emoji') {
             opts.push([curFallbackVal, curFallbackVal]);
@@ -955,15 +887,21 @@ async function refreshCeFolderAndFallback(forceScan = false) {
     ]);
     if (token !== ceRefreshToken) return;
 
-    const activeFolder = s.adFolders[ch.avatar] || baseFolder;
-    const activeSprites = await fetchFolderSprites(activeFolder);
+    if (baseFolder) baseFolderByAvatar.set(ch.avatar, baseFolder);
+    const savedFolders = getSavedFoldersForChar(ch);
+    const activeFolders = savedFolders.length ? savedFolders : (baseFolder ? [baseFolder] : []);
+    const activeSprites = await fetchMultiFolderSprites(activeFolders);
     if (token !== ceRefreshToken) return;
 
     const charPrefix = isGroupChat() ? `[${ch.name}] ` : '';
-    statusEl.textContent = `${charPrefix}Current folder: ${activeFolder || '(none)'} (${activeSprites.length})`;
-    upBtn.hidden = !activeFolder.includes('/');
-    const parentRoot = activeFolder.includes('/') ? activeFolder.split('/')[0] : activeFolder;
-    inputEl.placeholder = `Enter a subfolder name inside ${parentRoot} (e.g. dress)`;
+    statusEl.textContent = activeFolders.length > 1
+        ? `${charPrefix}Current folders (${activeFolders.length}/${MAX_REGISTERED_FOLDERS}): ${activeFolders.join(', ')} (${activeSprites.length})`
+        : `${charPrefix}Current folder: ${activeFolders[0] || '(none)'} (${activeSprites.length})`;
+    const lastActive = activeFolders[activeFolders.length - 1] || baseFolder || '';
+    const parentRoot = lastActive.includes('/') ? lastActive.split('/')[0] : lastActive;
+    inputEl.placeholder = parentRoot
+        ? `Enter a subfolder name inside ${parentRoot} (e.g. dress)`
+        : 'Enter subfolder name (e.g. dress)';
 
     const folderOptions = [];
     const optSeen = new Set();
@@ -982,17 +920,21 @@ async function refreshCeFolderAndFallback(forceScan = false) {
         const prefix = g.folder.includes('/') ? '↳ ' : '📁 ';
         pushOpt(g.folder, `${prefix}${g.folder} (${g.sprites.length})`);
     }
-    if (activeFolder && !optSeen.has(activeFolder)) {
-        pushOpt(activeFolder, `📁 ${activeFolder} (${activeSprites.length})`);
+    for (const folder of activeFolders) {
+        if (!optSeen.has(folder)) {
+            const cnt = spriteListCache.get(safeFolderName(folder))?.length ?? 0;
+            pushOpt(folder, `📁 ${folder} (${cnt})`);
+        }
     }
 
+    if (wrap._adTargetAvatar !== ch.avatar) wrap._adPendingSlot = false;
     wrap._adTargetAvatar = ch.avatar;
     wrap._adFolderOptions = folderOptions;
-    wrap._adActiveFolder = activeFolder;
-    renderFolderDropdown(wrap);
+    wrap._adActiveFolders = activeFolders;
+    renderFolderSlots(wrap);
 
     wrap._adSprites = activeSprites;
-    renderCePreviewGrid(wrap, activeSprites, activeFolder);
+    renderCePreviewGrid(wrap, activeSprites, activeFolders);
 
     const labels = uniqueLabels(activeSprites).sort((a, b) => a.localeCompare(b));
     const opts = [['#none', '[ None ]'], ...labels.map(lb => [lb, lb])];
@@ -1184,10 +1126,8 @@ function syncCeControls() {
 
 const BOXES_HTML = `
   <!-- 박스 1: 감정·장면 자동 이미지 -->
-  <fieldset class="pbj-box pbj-collapsible">
-    <legend class="pbj-toggle" tabindex="0" role="button" aria-expanded="true">
-      <i class="fa-solid fa-face-smile"></i>PB&amp;J Character Expressions<i class="fa-solid fa-chevron-right pbj-chevron"></i>
-    </legend>
+  <fieldset class="pbj-box">
+    <legend><i class="fa-solid fa-face-smile"></i>PB&amp;J Character Expressions</legend>
 
     <div class="pbj-item">
       <div class="pbj-opt pbj-opt-row">
@@ -1278,12 +1218,14 @@ const BOXES_HTML = `
             </button>
           </span>
         </div>
-        <small class="pbj-desc" id="ad_ce_folder_info" hidden style="margin-bottom:4px;">Images in this folder are passed as <code>{{label1}}</code>.</small>
-        <div class="pbj-field-head" style="margin-bottom:4px;">
+        <small class="pbj-desc" id="ad_ce_folder_info" hidden style="margin-bottom:4px;">Images in the registered folder(s) (up to 3) are passed as <code>{{label1}}</code>.</small>
+        <div class="pbj-field-head pbj-bt-folder-status-row">
           <small class="pbj-desc" id="ad_ce_folder_status"></small>
-          <button type="button" id="ad_ce_folder_up" class="pbj-bt-btn" hidden title="Go to parent folder">↑ Parent folder</button>
+          <button type="button" id="ad_ce_folder_add" class="pbj-bt-btn pbj-bt-folder-add-btn" title="Register another image folder (up to 3)">
+            <i class="fa-solid fa-plus"></i> Add folder (<span id="ad_ce_folder_count">0</span>/3)
+          </button>
         </div>
-        <select id="ad_ce_all_folders" class="text_pole" title="Select a character or subfolder"></select>
+        <div id="ad_ce_folder_slots" class="pbj-bt-folder-slots"></div>
         <div class="pbj-bt-input-row">
           <input type="text" id="ad_ce_folder_input" class="text_pole" placeholder="Enter subfolder name (e.g. dress)">
           <button type="button" id="ad_ce_folder_apply" class="pbj-bt-btn">Add subfolder</button>
@@ -1295,6 +1237,8 @@ const BOXES_HTML = `
           <div class="pbj-bt-preview-grid" id="ad_ce_preview_grid"></div>
         </div>
       </div>
+
+      <div class="pbj-bt-divider" role="separator"></div>
 
       <div class="pbj-field">
         <div class="pbj-field-head">
@@ -1364,15 +1308,11 @@ const BOXES_HTML = `
       </div>
       <small class="pbj-desc">Only expressions that have an image in the current folder are shown.</small>
     </div>
-
-    <small class="pbj-desc pbj-hint">Click to expand: avatar &amp; standing expressions, image folder, classifier API, fallback.</small>
   </fieldset>
 
-  <!-- 박스 2: 감정표현 세부 설정 (접이식 · 컴팩트) -->
-  <fieldset class="pbj-box pbj-collapsible pbj-collapsed pbj-compact" id="ad_ce_adv_box">
-    <legend class="pbj-toggle" tabindex="0" role="button" aria-expanded="false">
-      <i class="fa-solid fa-sliders"></i>Expression Settings<i class="fa-solid fa-chevron-right pbj-chevron"></i>
-    </legend>
+  <!-- 박스 2: 감정표현 세부 설정 (컴팩트) -->
+  <fieldset class="pbj-box pbj-compact" id="ad_ce_adv_box">
+    <legend><i class="fa-solid fa-sliders"></i>Expression Settings</legend>
     <small class="pbj-desc pbj-intro" id="ad_ce_adv_intro" style="margin-bottom:calc(var(--pbj-sp) * 2);">Note: These settings apply only to this extension’s emotion and scene classification.</small>
 
     <div class="pbj-item">
@@ -1414,8 +1354,6 @@ const BOXES_HTML = `
       </label>
       <small class="pbj-desc">Newly created messages from slash commands (/sendas, /comment, /sys, etc.) are not sent for emotion or inline classification. Existing messages are not affected.</small>
     </div>
-
-    <small class="pbj-desc pbj-hint">Click to expand: expression filter, English translation, multiple sprites, re-roll, instant reveal, skip slash-command messages.</small>
   </fieldset>
 `;
 
@@ -1452,22 +1390,6 @@ function bindPanel(wrap) {
             after?.();
         });
     };
-
-    // 접이식 박스
-    for (const box of wrap.querySelectorAll('.pbj-collapsible')) {
-        const head = box.querySelector('.pbj-toggle');
-        const toggle = () => {
-            const collapsed = box.classList.toggle('pbj-collapsed');
-            head.setAttribute('aria-expanded', String(!collapsed));
-        };
-        head.addEventListener('click', toggle);
-        head.addEventListener('keydown', (e) => {
-            if (e.key !== 'Enter' && e.key !== ' ') return;
-            e.preventDefault();
-            toggle();
-        });
-        box.querySelector('.pbj-hint')?.addEventListener('click', toggle);
-    }
 
     // PB&J 서랍이나 Butter 탭을 열 때 지연된 폴더 스캔 실행
     const triggerLazyScan = () => {
@@ -1521,21 +1443,13 @@ function bindPanel(wrap) {
         notifyJellyCharToggle();
     });
 
-    byId('ad_ce_folder_up').addEventListener('click', () => {
-        const cur = wrap._adActiveFolder || '';
-        if (!cur.includes('/')) return;
-        const parent = cur.split('/')[0];
-        const ch = getPanelTargetChar();
-        const base = ch ? getBaseFolderCandidates(ch).roots[0] : '';
-        applyCeFolderOverride(parent === base ? '' : parent, true);
-    });
-
-    byId('ad_ce_all_folders').addEventListener('change', (e) => {
-        const val = String(e.target.value || '');
-        if (!val) return;
-        const ch = getPanelTargetChar();
-        const base = ch ? getBaseFolderCandidates(ch).roots[0] : '';
-        applyCeFolderOverride(val === base ? '' : val, true);
+    byId('ad_ce_folder_add').addEventListener('click', () => {
+        const cur = normalizeFolderList(wrap._adActiveFolders, MAX_REGISTERED_FOLDERS);
+        if (!wrap._adTargetAvatar || cur.length >= MAX_REGISTERED_FOLDERS) return;
+        wrap._adPendingSlot = true;
+        renderFolderSlots(wrap);
+        const selects = wrap.querySelectorAll('#ad_ce_folder_slots select');
+        selects[selects.length - 1]?.focus();
     });
 
     const handleCeFolderApply = async () => {
@@ -1555,12 +1469,15 @@ function bindPanel(wrap) {
             .map(s => trimSlashes(s.trim()))
             .filter(Boolean);
         if (!entries.length) {
-            applyCeFolderOverride('', true);
+            wrap._adPendingSlot = false;
+            applyCeFoldersOverride([], true);
             return;
         }
 
         const { baseFolder } = await fetchAllSpriteGroups(ch);
-        const curRoot = (wrap._adActiveFolder || baseFolder || '').split('/')[0];
+        const curFolders = normalizeFolderList(wrap._adActiveFolders, MAX_REGISTERED_FOLDERS);
+        const lastActive = curFolders[curFolders.length - 1] || baseFolder || '';
+        const curRoot = lastActive.split('/')[0];
         const foundTargets = [];
         const notFound = [];
 
@@ -1585,7 +1502,20 @@ function bindPanel(wrap) {
                 if (cached) upsertFolderCacheEntry(target, cached.length);
             }
             input.value = '';
-            applyCeFolderOverride(foundTargets[foundTargets.length - 1], true);
+            let nextFolders;
+            if (wrap._adPendingSlot) {
+                nextFolders = normalizeFolderList([...curFolders, ...foundTargets], MAX_REGISTERED_FOLDERS);
+            } else if (foundTargets.length > 1) {
+                nextFolders = normalizeFolderList(foundTargets, MAX_REGISTERED_FOLDERS);
+            } else if (curFolders.length <= 1) {
+                nextFolders = [foundTargets[0]];
+            } else if (curFolders.length < MAX_REGISTERED_FOLDERS) {
+                nextFolders = normalizeFolderList([...curFolders, foundTargets[0]], MAX_REGISTERED_FOLDERS);
+            } else {
+                nextFolders = normalizeFolderList([...curFolders.slice(0, MAX_REGISTERED_FOLDERS - 1), foundTargets[0]], MAX_REGISTERED_FOLDERS);
+            }
+            wrap._adPendingSlot = false;
+            applyCeFoldersOverride(nextFolders, true);
         }
         if (notFound.length) {
             msg.textContent = `Could not find images in "${notFound.join('", "')}".`;
@@ -1602,7 +1532,7 @@ function bindPanel(wrap) {
     byId('ad_ce_preview_search').addEventListener('input', () => {
         clearTimeout(previewSearchTimer);
         previewSearchTimer = setTimeout(() => {
-            renderCePreviewGrid(wrap, wrap._adSprites || [], wrap._adActiveFolder || '');
+            renderCePreviewGrid(wrap, wrap._adSprites || [], wrap._adActiveFolders || []);
         }, 150);
     });
 
@@ -1736,6 +1666,7 @@ export function init() {
         },
         isHolding: (msgId) => isEnabled() && isMessageHeld(msgId),
         getActiveFolder: (ch) => getActiveFolderForChar(ch),
+        getActiveFolders: (ch) => getActiveFoldersForChar(ch),
         isCharDisabled: (ch) => isCharExprDisabled(ch),
         getSharedOptions: () => {
             const st = getSettings();
@@ -1747,8 +1678,12 @@ export function init() {
         },
         getFolderHints: () => {
             const st = getSettings();
+            const folders = [];
+            for (const val of Object.values(st.adFolders || {})) {
+                folders.push(...normalizeFolderList(val, MAX_REGISTERED_FOLDERS));
+            }
             return {
-                folders: Object.values(st.adFolders || {}),
+                folders,
                 savedSubfolders: st.savedSubfolders || [],
             };
         },

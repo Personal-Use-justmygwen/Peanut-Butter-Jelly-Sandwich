@@ -7,7 +7,7 @@ export const EXT = 'pbj-sandwich';
 const DEFAULTS = {
     peanut: { enabled: true },
     butter: { enabled: true },
-    jelly:  { enabled: true },
+    jelly:  { enabled: false },
     toast:  { enabled: true },
     crust:  { enabled: true },
 };

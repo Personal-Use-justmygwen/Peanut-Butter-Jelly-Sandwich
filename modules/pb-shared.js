@@ -5,6 +5,7 @@ import { oai_settings } from '../../../../openai.js';
 export const CHAT_SAVE_DELAY_MS = 1000;
 export const GENERATE_RAW_TIMEOUT_MS = 60000;
 export const INLINE_TAG_RE = /\[expr:\s*([^\]\n]{1,60}?)\s*\]/gi;
+export const MAX_REGISTERED_FOLDERS = 3;
 
 export const DIRECT_PROVIDER_OPTIONS = `
     <option value="makersuite">Google AI Studio (MakerSuite)</option>
@@ -94,6 +95,12 @@ export async function runWithConcurrency(items, worker, limit = 5) {
 
 /* ---------- 캐릭터 / 채팅 헬퍼 ---------- */
 
+export function isElVisible(el) {
+    if (!el || !el.isConnected) return false;
+    if (typeof el.checkVisibility === 'function') return el.checkVisibility();
+    return el.offsetParent !== null;
+}
+
 export function curChar() {
     const ctx = getContext();
     if (ctx.groupId) return null;
@@ -112,14 +119,35 @@ export function getCurrentGroup() {
     return ctx.groups.find(g => g && g.id === ctx.groupId) || null;
 }
 
+let cachedCharsRef = null;
+let cachedCharsLen = -1;
+let cachedCharByAvatar = new Map();
+let cachedCharByName = new Map();
+
+function getCharMaps(chars) {
+    if (chars === cachedCharsRef && chars.length === cachedCharsLen) {
+        return { byAvatar: cachedCharByAvatar, byName: cachedCharByName };
+    }
+    const byAvatar = new Map();
+    const byName = new Map();
+    for (let i = 0; i < chars.length; i++) {
+        const ch = chars[i];
+        if (!ch) continue;
+        if (ch.avatar) byAvatar.set(ch.avatar, ch);
+        if (ch.name && !byName.has(ch.name)) byName.set(ch.name, ch);
+    }
+    cachedCharsRef = chars;
+    cachedCharsLen = chars.length;
+    cachedCharByAvatar = byAvatar;
+    cachedCharByName = byName;
+    return { byAvatar, byName };
+}
+
 export function getGroupMembers() {
     const ctx = getContext();
     const group = getCurrentGroup();
     if (!group || !Array.isArray(group.members) || !Array.isArray(ctx.characters)) return [];
-    const byAvatar = new Map();
-    for (const ch of ctx.characters) {
-        if (ch?.avatar) byAvatar.set(ch.avatar, ch);
-    }
+    const { byAvatar } = getCharMaps(ctx.characters);
     const members = [];
     const seen = new Set();
     for (const av of group.members) {
@@ -158,14 +186,16 @@ export function resolveMessageChar(m) {
     const chars = Array.isArray(ctx.characters) ? ctx.characters : [];
     if (!chars.length) return null;
 
+    const { byAvatar, byName } = getCharMaps(chars);
+
     if (m.original_avatar) {
-        const found = chars.find(ch => ch?.avatar === m.original_avatar);
+        const found = byAvatar.get(m.original_avatar);
         if (found) return found;
     }
     if (m.force_avatar) {
         const fa = extractAvatarFromForceAvatar(m.force_avatar);
         if (fa) {
-            const found = chars.find(ch => ch?.avatar === fa);
+            const found = byAvatar.get(fa);
             if (found) return found;
         }
     }
@@ -173,6 +203,8 @@ export function resolveMessageChar(m) {
         const members = getGroupMembers();
         const inGroup = members.find(ch => ch.name === m.name);
         if (inGroup) return inGroup;
+        const cached = byName.get(m.name);
+        if (cached && cached.name === m.name) return cached;
         const anyChar = chars.find(ch => ch?.name === m.name);
         if (anyChar) return anyChar;
     }
@@ -233,6 +265,43 @@ export async function fetchFolderSprites(folderName, force = false) {
         // 네트워크 오류/타임아웃도 '이미지 없음'으로 취급
     }
     return [];
+}
+
+export function normalizeFolderList(val, max = MAX_REGISTERED_FOLDERS) {
+    const raw = Array.isArray(val) ? val : (typeof val === 'string' && val.trim() ? [val] : []);
+    const out = [];
+    const seen = new Set();
+    for (const item of raw) {
+        const safe = safeFolderName(item);
+        if (!safe || seen.has(safe)) continue;
+        seen.add(safe);
+        out.push(safe);
+        if (out.length >= max) break;
+    }
+    return out;
+}
+
+export async function fetchMultiFolderSprites(folders, force = false) {
+    const list = normalizeFolderList(folders, Infinity);
+    if (!list.length) return [];
+    const results = await Promise.all(list.map(async (folder) => {
+        const sprites = await fetchFolderSprites(folder, force);
+        return sprites.map(sp => ({ ...sp, folder }));
+    }));
+    return results.flat();
+}
+
+export function getMultiFolderSpritesSync(folders) {
+    const list = normalizeFolderList(folders, Infinity);
+    if (!list.length) return [];
+    const out = [];
+    for (const folder of list) {
+        const sprites = spriteListCache.get(safeFolderName(folder)) || [];
+        for (const sp of sprites) {
+            out.push({ ...sp, folder });
+        }
+    }
+    return out;
 }
 
 export function getBaseFolderCandidates(ch) {
@@ -338,6 +407,14 @@ export function addPeanutSubfolder(saveKey) {
 
 export function getButterActiveFolder(ch = null) {
     return butterBridge?.getActiveFolder?.(ch) || '';
+}
+
+export function getButterActiveFolders(ch = null) {
+    if (typeof butterBridge?.getActiveFolders === 'function') {
+        return normalizeFolderList(butterBridge.getActiveFolders(ch));
+    }
+    const single = getButterActiveFolder(ch);
+    return single ? [single] : [];
 }
 
 export function isButterCharDisabled(ch = null) {
@@ -745,6 +822,8 @@ export async function invalidateFolderCache(folderName) {
     upsertFolderCacheEntry(safe, updated.length);
 }
 
+const AUTO_SCAN_ALL_CHAR_LIMIT = 60;
+
 export async function discoverAllSpriteFolders(force = false) {
     if (force) {
         spriteListCache.clear();
@@ -759,8 +838,11 @@ export async function discoverAllSpriteFolders(force = false) {
 
     discoverInFlight = (async () => {
         const candidates = new Set();
+        const scanChars = (force || chars.length <= AUTO_SCAN_ALL_CHAR_LIMIT)
+            ? chars
+            : [curChar()?.ch, ...getGroupMembers()].filter(Boolean);
 
-        for (const ch of chars) {
+        for (const ch of scanChars) {
             if (!ch) continue;
             if (ch.name) candidates.add(ch.name.trim());
             if (ch.avatar) candidates.add(stripExtension(ch.avatar));
@@ -781,6 +863,16 @@ export async function discoverAllSpriteFolders(force = false) {
         for (const sub of savedSubfolders) {
             if (sub) candidates.add(sub);
         }
+        const jellyHints = jellyBridge?.getFolderHints?.() || { folders: [], savedSubfolders: [] };
+        for (const f of (jellyHints.folders || [])) {
+            if (f) {
+                candidates.add(f);
+                if (f.includes('/')) candidates.add(f.split('/')[0]);
+            }
+        }
+        for (const sub of (jellyHints.savedSubfolders || [])) {
+            if (sub) candidates.add(sub);
+        }
 
         const results = await runWithConcurrency(
             [...candidates].map(safeFolderName).filter(Boolean),
@@ -799,4 +891,193 @@ export async function discoverAllSpriteFolders(force = false) {
     });
 
     return discoverInFlight;
+}
+
+/* ---------- 스프라이트 미리보기 이름변경 / 삭제 모달 (Butter & Jelly 공용) ---------- */
+
+export function spriteFileInfo(sprite) {
+    const fileName = safeDecode((sprite.path || '').split('?')[0].split('/').pop() || '');
+    const baseName = stripExtension(fileName) || sprite.label;
+    const ext = fileName.includes('.') ? fileName.slice(fileName.lastIndexOf('.')) : '.png';
+    return { fileName, baseName, ext };
+}
+
+async function deleteSpriteFile(folderName, sprite) {
+    const safeFolder = safeFolderName(folderName);
+    if (!safeFolder) throw new Error('Invalid folder name.');
+    const { baseName: spriteName } = spriteFileInfo(sprite);
+    const r = await fetch('/api/sprites/delete', {
+        method: 'POST',
+        headers: getContext().getRequestHeaders(),
+        body: JSON.stringify({ name: safeFolder, label: sprite.rawLabel ?? sprite.label, spriteName }),
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+}
+
+async function renameSpriteFile(folderName, sprite, newBaseName) {
+    const safeFolder = safeFolderName(folderName);
+    if (!safeFolder) throw new Error('Invalid folder name.');
+    const { baseName: oldBaseName, ext } = spriteFileInfo(sprite);
+    const cleanNew = newBaseName.trim().replace(/[\\/:*?"<>|]/g, '');
+    if (!cleanNew) throw new Error('Please enter a new name.');
+    if (cleanNew === oldBaseName) return false;
+
+    if (cleanNew.toLowerCase() === oldBaseName.toLowerCase()) {
+        throw new Error('Changing only letter case is not supported directly. Please rename to a different name first.');
+    }
+
+    const existing = await fetchFolderSprites(safeFolder, true);
+    const newLower = cleanNew.toLowerCase();
+    const conflict = existing.some((sp) => {
+        const spBase = spriteFileInfo(sp).baseName || '';
+        return spBase.toLowerCase() === newLower && sp.path !== sprite.path;
+    });
+    if (conflict) {
+        throw new Error(`An image named "${cleanNew}" already exists in this folder.`);
+    }
+
+    const imgRes = await fetch(sprite.path, { cache: 'no-cache' });
+    if (!imgRes.ok) throw new Error('Could not load the original image.');
+    const blob = await imgRes.blob();
+    const file = new File([blob], cleanNew + ext, { type: blob.type || 'image/png' });
+    const newLabel = cleanNew.toLowerCase().match(/^(.+?)(?:[-.].*?)?$/)?.[1] || cleanNew.toLowerCase();
+
+    const formData = new FormData();
+    formData.append('name', safeFolder);
+    formData.append('label', newLabel);
+    formData.append('spriteName', cleanNew);
+    formData.append('avatar', file);
+
+    const headers = getContext().getRequestHeaders({ omitContentType: true });
+    delete headers['Content-Type'];
+    const upRes = await fetch('/api/sprites/upload', {
+        method: 'POST',
+        headers,
+        body: formData,
+    });
+    if (!upRes.ok) throw new Error(`Upload failed (HTTP ${upRes.status})`);
+
+    await deleteSpriteFile(safeFolder, sprite);
+    return true;
+}
+
+export function openSpriteActionModal(folderName, sprite, onChanged = null) {
+    document.getElementById('ad_sprite_modal')?.remove();
+
+    const { fileName, baseName, ext } = spriteFileInfo(sprite);
+
+    const overlay = document.createElement('div');
+    overlay.id = 'ad_sprite_modal';
+
+    const box = document.createElement('div');
+    box.className = 'ad-modal-box';
+
+    const preview = document.createElement('div');
+    preview.className = 'ad-modal-preview';
+    const img = document.createElement('img');
+    img.src = sprite.path;
+    const meta = document.createElement('div');
+    meta.className = 'ad-modal-meta';
+    meta.textContent = `${folderName} / ${fileName}`;
+    preview.append(img, meta);
+
+    const field = document.createElement('label');
+    field.className = 'pbj-field';
+    field.style.marginTop = '0';
+    const fname = document.createElement('span');
+    fname.className = 'pbj-field-name';
+    fname.textContent = `Image name (without ${ext})`;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'text_pole';
+    input.value = baseName;
+    field.append(fname, input);
+
+    const msg = document.createElement('small');
+    msg.className = 'pbj-desc pbj-warn';
+    msg.hidden = true;
+
+    const actions = document.createElement('div');
+    actions.className = 'ad-modal-actions';
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'menu_button ad-modal-btn';
+    delBtn.textContent = 'Delete';
+
+    const rightBtns = document.createElement('div');
+    rightBtns.className = 'ad-modal-actions-right';
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'menu_button ad-modal-btn';
+    cancelBtn.textContent = 'Close';
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'menu_button ad-modal-btn ad-modal-btn-primary';
+    saveBtn.textContent = 'Rename';
+
+    rightBtns.append(cancelBtn, saveBtn);
+    actions.append(delBtn, rightBtns);
+    box.append(preview, field, msg, actions);
+    overlay.append(box);
+
+    const close = () => {
+        document.removeEventListener('keydown', onKey);
+        overlay.remove();
+    };
+    const onKey = (ev) => { if (ev.key === 'Escape') close(); };
+    document.addEventListener('keydown', onKey);
+    overlay.addEventListener('click', (ev) => { if (ev.target === overlay) close(); });
+    cancelBtn.addEventListener('click', close);
+
+    const afterChange = () => {
+        setTimeout(async () => {
+            await invalidateFolderCache(folderName);
+            onChanged?.();
+        }, 200);
+    };
+
+    const doRename = async () => {
+        msg.hidden = true;
+        saveBtn.disabled = true;
+        try {
+            const changed = await renameSpriteFile(folderName, sprite, input.value);
+            if (changed) {
+                toastr?.success?.(`Renamed to "${escapeHtml(input.value.trim() + ext)}".`);
+                afterChange();
+            }
+            close();
+        } catch (err) {
+            msg.textContent = err?.message || 'Failed to rename the image.';
+            msg.hidden = false;
+            saveBtn.disabled = false;
+        }
+    };
+
+    saveBtn.addEventListener('click', doRename);
+    input.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') { ev.preventDefault(); doRename(); }
+    });
+
+    delBtn.addEventListener('click', async () => {
+        if (!confirm(`Delete "${fileName}"? This cannot be undone.`)) return;
+        msg.hidden = true;
+        delBtn.disabled = true;
+        try {
+            await deleteSpriteFile(folderName, sprite);
+            toastr?.success?.(`Deleted "${escapeHtml(fileName)}".`);
+            afterChange();
+            close();
+        } catch (err) {
+            msg.textContent = err?.message || 'Failed to delete the image.';
+            msg.hidden = false;
+            delBtn.disabled = false;
+        }
+    });
+
+    document.body.append(overlay);
+    input.focus();
+    input.select();
 }
