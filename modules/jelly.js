@@ -1,1766 +1,1705 @@
-// jelly.js - Jelly (구 Bind a Few More)
-// 하는 일: 캐릭터/그룹별로 테마, 연결(프로파일/프리셋+모델), 배경, QR 세트, 추가 CSS를 바인딩
-// 설정 키: getAllSettings().jelly (구 단독 확장 char_binder 설정이 있으면 최초 1회 자동 마이그레이션)
-// 의존: settings.js
+// jelly.js - Jelly (Inline Expression Images)
+// 하는 일:
+//   1) AI 메시지 본문 안에 인라인 감정표현 이미지 표시 ([expr:LABEL] 태그 또는 별도 API 구간 분할 분류)
+//   2) 인라인 전용 이미지 폴더 선택, 출현 확률, 기기별 이미지 너비, 프롬프트 탭 관리
+//   3) 채팅 내 인라인 이미지 일괄 제거
+// 설정 키: getAllSettings().jelly (구 butter 의 인라인 설정이 있으면 최초 1회 자동 마이그레이션)
+// 의존: settings.js, pb-shared.js, butterknife.js
 
-import { extension_settings, getContext, saveMetadataDebounced } from '../../../../extensions.js';
-import {
-    eventSource,
-    event_types,
-    getRequestHeaders,
-    chat_metadata,
-    getCurrentChatId,
-    main_api,
-} from '../../../../../script.js';
-import * as backgroundsModule from '../../../../backgrounds.js';
-import { Popup, POPUP_TYPE, POPUP_RESULT } from '../../../../popup.js';
+import { getContext } from '../../../../extensions.js';
 import { getAllSettings, saveSettings } from './settings.js';
+import { registerInterceptor } from './butterknife.js';
+import {
+    DIRECT_PROVIDER_OPTIONS,
+    GENERATE_RAW_TIMEOUT_MS,
+    INLINE_TAG_RE,
+    addMessageHold,
+    bindWheelScroll,
+    callDirectClassifierApi,
+    clearMessageHolds,
+    curChar,
+    defaultAvatarUrl,
+    discoverAllSpriteFolders,
+    fetchAllSpriteGroups,
+    fetchFolderSprites,
+    fillSelect,
+    findBaseFolder,
+    formatLabels,
+    getActiveSpeakingChar,
+    getButterActiveFolder,
+    getButterSharedOptions,
+    getCachedSpriteFolders,
+    getGroupMembers,
+    getProviderDefaultModel,
+    isButterCharDisabled,
+    isGroupChat,
+    isMessageHeld,
+    isSlashMade,
+    plainMessageText,
+    preloadImage,
+    registerJellyBridge,
+    releaseMessageHold,
+    resolveMessageChar,
+    restoreTabScroll,
+    safeFolderName,
+    saveChatSoon,
+    spriteListCache,
+    toZoomSafePath,
+    uniqueLabels,
+    withTimeout,
+} from './pb-shared.js';
 
 const KEY = 'jelly';
-const OLD_MODULE = 'char_binder'; // 예전 단독 확장 저장 키 (자동 마이그레이션용)
-const EXT_NAME = 'Jelly :: Binder';
-const CSS_TAG_ATTR = 'data-cb-css';
-const openCssIds = new Set();
-// ST 배경 Lock이 채팅 메타데이터에 저장되는 키 (backgrounds.js 의 BG_METADATA_KEY 와 동일)
-const BG_METADATA_KEY = 'custom_background';
+const INLINE_PROMPT_ID = 'alter_descriptions_inline';
+const INLINE_SOURCES = ['ai', 'main', 'direct'];
+
+const SINGLE_INLINE_PROMPT = 'At the very end of every reply, on its own new line, add exactly one expression tag in the form [expr:LABEL], where LABEL is the single best-matching label for the character\'s emotion or the scene in that reply. Choose LABEL only from this list: {{label2}}. Never explain or mention the tag in the story.';
+const DEFAULT_INLINE_PROMPT = 'When the character\'s emotion or the scene changes significantly, insert an expression tag on its own line in the form [expr:LABEL], naturally placed where the shift occurs or at the end (maximum 1-2 tags per reply, only when appropriate). Choose LABEL only from this list: {{label2}}. Never explain or mention the tag in the story.';
+const SINGLE_INLINE_LLM_PROMPT = 'Select the single best-matching image label for the last message (character, expression, location, time of day, or scene). Output ONLY the exact label string from the list below with no explanation, quotes, or punctuation. Available labels: {{label2}}';
+const DEFAULT_INLINE_LLM_PROMPT = 'The message below is divided into numbered sections ([Part 1], [Part 2], ...). For EACH section, choose the single best-matching image label for the character\'s emotion or scene in that section, or write NONE if no image fits or the emotion has not changed. You MUST output one line for every section in order, strictly formatted as:\n1: LABEL\n2: LABEL\n(Example with 4 sections:\n1: smile\n2: NONE\n3: blush\n4: surprised)\nOutput ONLY those numbered lines with no explanation. Available labels: {{label2}}';
 
 const DEFAULTS = {
-    defaultEnabled: true,       // 따로 껐켰 설정 안 한 캐릭터의 기본값 (기본 켜짐)
-    defaultEnabledGroup: true,  // 따로 껐켰 설정 안 한 그룹의 기본값 (기본 켜짐)
-    enabledTargets: {},         // { [characterAvatar | "group:<id>"]: true | false }
-    bgColumns: 3,
-    bgPreload: false,      // 바인딩된 배경 이미지를 미리 받아 메모리에 잡아 둘지 (기본 꺼짐)
-    // { [characterAvatar | "group:<id>"]: { enabled, theme, connMode('preset'|'profile'), profile, preset, source, model, background, qrSets[], cssSnippets[{ id, name, css, enabled }] } }
-    bindings: {},
+    adInlineEnabled: false,
+    adInlinePrompts: [
+        { name: 'Illustration Style', text: DEFAULT_INLINE_PROMPT },
+        { name: 'Single at End', text: SINGLE_INLINE_PROMPT },
+    ],
+    adInlineActive: 0,
+    adInlineDropLast: false,
+    adInlineChance: 100,
+    adInlineWidthPhone: 100,
+    adInlineWidthTablet: 60,
+    adInlineWidthPc: 45,
+    adInlineSource: 'ai',
+    adInlineDirectProvider: 'makersuite',
+    adInlineDirectModel: 'gemini-2.5-flash',
+    adInlineLlmPrompts: [
+        { name: 'Illustration Style', text: DEFAULT_INLINE_LLM_PROMPT },
+        { name: 'Single at End', text: SINGLE_INLINE_LLM_PROMPT },
+    ],
+    adInlineLlmActive: 0,
+    adInlineFolders: {},
 };
 
-let backgroundList = [];   // [{ file, thumb }]
-let selectedBg = '';
-let qrTimer = null;
-let lastQrKey = '';        // "chatId|세트목록" — 이미 QR 연결을 확인한 상태
-let refreshTargetFn = null;
+const MIGRATE_KEYS = Object.keys(DEFAULTS);
+const BOOLEAN_SETTINGS = ['adInlineEnabled', 'adInlineDropLast'];
+const STRING_SETTINGS = ['adInlineDirectProvider', 'adInlineDirectModel'];
 
-// ------------------------------------------------------------------
-// 공용 헬퍼
-// ------------------------------------------------------------------
+const PROMPT_SETS = {
+    inline: { list: 'adInlinePrompts', active: 'adInlineActive', def: DEFAULT_INLINE_PROMPT, textarea: 'ad_inline_prompt', tabs: 'ad_inline_tabs' },
+    inlineLlm: { list: 'adInlineLlmPrompts', active: 'adInlineLlmActive', def: DEFAULT_INLINE_LLM_PROMPT, textarea: 'ad_inline_llm_prompt', tabs: 'ad_inline_llm_tabs' },
+};
 
-// 화면에 보이는지 (jQuery 의 :visible 과 달리 레이아웃을 강제하지 않는다)
-function isShown(el) {
-    if (!el) return false;
-    return typeof el.checkVisibility === 'function' ? el.checkVisibility() : el.getClientRects().length > 0;
+const BUILTIN_PROMPTS = {
+    inline: [
+        { name: 'Illustration Style', text: DEFAULT_INLINE_PROMPT },
+        { name: 'Single at End', text: SINGLE_INLINE_PROMPT },
+    ],
+    inlineLlm: [
+        { name: 'Illustration Style', text: DEFAULT_INLINE_LLM_PROMPT },
+        { name: 'Single at End', text: SINGLE_INLINE_LLM_PROMPT },
+    ],
+};
+
+function isBuiltinPromptIndex(kind, i) {
+    return Boolean(BUILTIN_PROMPTS[kind]) && i >= 0 && i < BUILTIN_PROMPTS[kind].length;
 }
 
-// Enter / Space 를 누르면 fn 을 부르고 기본 동작은 막는다 (클릭처럼 쓰는 버튼용)
-function activateOnKey(e, fn) {
-    if (e.key !== 'Enter' && e.key !== ' ') return;
-    e.preventDefault();
-    fn();
+function enforceBuiltinPrompts(s) {
+    for (const kind of Object.keys(BUILTIN_PROMPTS)) {
+        const set = PROMPT_SETS[kind];
+        const builtins = BUILTIN_PROMPTS[kind];
+        const list = s[set.list];
+        const isBuiltinName = (n) => builtins.some(b => b.name === n);
+        const shapeOk = builtins.every((b, i) => list[i]?.name === b.name);
+        if (shapeOk) {
+            builtins.forEach((b, i) => {
+                list[i].name = b.name;
+                if (!String(list[i].text || '').trim()) list[i].text = b.text;
+            });
+            continue;
+        }
+        const cur = list[s[set.active]];
+        const customs = list.filter(p => !isBuiltinName(p.name));
+        let newActive = 0;
+        if (cur) {
+            const bi = builtins.findIndex(b => b.name === cur.name);
+            if (bi >= 0) newActive = bi;
+            else {
+                const ci = customs.indexOf(cur);
+                newActive = ci >= 0 ? ci + builtins.length : 0;
+            }
+        }
+        const carry = (b) => {
+            const existing = list.find(p => p.name === b.name);
+            return { name: b.name, text: String(existing?.text || '').trim() ? existing.text : b.text };
+        };
+        s[set.list] = [...builtins.map(carry), ...customs];
+        s[set.active] = newActive;
+    }
 }
 
-// 팝업 안에 들어갈 내용 틀 (제목 포함). title 은 문자열 또는 노드/jQuery 배열
-function createPopupContent(title) {
-    const $content = $('<div class="char-binder-settings cb-popup"></div>');
-    const $title = $('<h3 class="cb-popup-title"></h3>');
-    if (typeof title === 'string') $title.text(title);
-    else $title.append(...title);
-    return $content.append($title);
+function normalizePromptSet(s, set) {
+    if (!Array.isArray(s[set.list]) || !s[set.list].length) {
+        s[set.list] = [{ name: '', text: set.def }];
+    }
+    s[set.list] = s[set.list]
+        .filter(item => item && typeof item === 'object')
+        .map(item => ({ name: typeof item.name === 'string' ? item.name : '', text: typeof item.text === 'string' ? item.text : '' }));
+    if (!s[set.list].length) s[set.list] = [{ name: '', text: set.def }];
+    if (!Number.isInteger(s[set.active]) || s[set.active] < 0 || s[set.active] >= s[set.list].length) s[set.active] = 0;
 }
 
-function createMenuPopup($content, options = {}) {
-    return new Popup($content[0], POPUP_TYPE.TEXT, '', { okButton: 'Close', allowVerticalScrolling: true, ...options });
+function applyInlineWidth(s) {
+    const st = document.documentElement.style;
+    st.setProperty('--ad-iw-phone', s.adInlineWidthPhone + '%');
+    st.setProperty('--ad-iw-tablet', s.adInlineWidthTablet + '%');
+    st.setProperty('--ad-iw-pc', s.adInlineWidthPc + '%');
 }
 
-function getBackgroundPath(file) {
-    if (typeof backgroundsModule.getBackgroundPath === 'function') return backgroundsModule.getBackgroundPath(file);
-    return `backgrounds/${encodeURIComponent(file)}`;
-}
-
-function plain(v) {
-    return String(v ?? '').replace(/[<>]/g, '');
-}
-
-const MODEL_NAME_MAX = 200;
-function sanitizeModelName(v) {
-    return String(v ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, MODEL_NAME_MAX);
-}
-
-function debounce(fn, ms) {
-    let t = null;
-    return (...args) => {
-        clearTimeout(t);
-        t = setTimeout(() => fn(...args), ms);
-    };
-}
-
-// ------------------------------------------------------------------
-// 설정 / 대상 판별
-// ------------------------------------------------------------------
-
-// 예전 단독 확장(char_binder)의 설정이 있고 jelly 에 아직 바인딩이 없으면 최초 1회 가져온다
-function migrateOldSettings() {
-    const s = getSettings();
-    if (s._migratedFromCharBinder) return;
-    const old = extension_settings[OLD_MODULE];
-    if (old && !Object.keys(s.bindings).length) {
-        if (typeof old.bgColumns === 'number') s.bgColumns = old.bgColumns;
-        if (typeof old.bgPreload === 'boolean') s.bgPreload = old.bgPreload;
-        if (old.bindings && typeof old.bindings === 'object') {
-            s.bindings = JSON.parse(JSON.stringify(old.bindings));
+function migrateFromButter(s) {
+    if (s._migratedFromButter) return;
+    const butter = getAllSettings().butter;
+    if (butter && typeof butter === 'object') {
+        for (const k of MIGRATE_KEYS) {
+            if (s[k] === undefined && butter[k] !== undefined) {
+                s[k] = typeof butter[k] === 'object' && butter[k] !== null
+                    ? JSON.parse(JSON.stringify(butter[k]))
+                    : butter[k];
+            }
         }
     }
-    s._migratedFromCharBinder = true;
+    s._migratedFromButter = true;
     saveSettings();
 }
 
+let normalizedSettingsRef = null;
 function getSettings() {
     const pantry = getAllSettings();
     if (!pantry[KEY]) pantry[KEY] = {};
     const s = pantry[KEY];
-    for (const [k, v] of Object.entries(DEFAULTS)) {
-        if (s[k] === undefined) s[k] = typeof v === 'object' && v !== null ? JSON.parse(JSON.stringify(v)) : v;
+    if (s === normalizedSettingsRef) return s;
+
+    migrateFromButter(s);
+
+    normalizePromptSet(s, PROMPT_SETS.inline);
+    normalizePromptSet(s, PROMPT_SETS.inlineLlm);
+    enforceBuiltinPrompts(s);
+
+    for (const key of BOOLEAN_SETTINGS) {
+        if (typeof s[key] !== 'boolean') s[key] = DEFAULTS[key];
     }
-    if (!s.bindings || typeof s.bindings !== 'object') s.bindings = {};
-    if (!s.enabledTargets || typeof s.enabledTargets !== 'object') s.enabledTargets = {};
+    for (const key of STRING_SETTINGS) {
+        if (typeof s[key] !== 'string') s[key] = DEFAULTS[key];
+    }
+    if (!s.adInlineFolders || typeof s.adInlineFolders !== 'object') s.adInlineFolders = {};
+    if (!INLINE_SOURCES.includes(s.adInlineSource)) s.adInlineSource = DEFAULTS.adInlineSource;
+    s.adInlineChance = Number.isFinite(Number(s.adInlineChance))
+        ? Math.min(100, Math.max(0, Math.round(Number(s.adInlineChance))))
+        : DEFAULTS.adInlineChance;
+    for (const k of ['adInlineWidthPhone', 'adInlineWidthTablet', 'adInlineWidthPc']) {
+        const n = Number(s[k]);
+        s[k] = Number.isFinite(n) ? Math.min(100, Math.max(10, Math.round(n))) : DEFAULTS[k];
+    }
+
+    normalizedSettingsRef = s;
+    applyInlineWidth(s);
     return s;
 }
 
-function getTarget() {
+const isEnabled = () => !!getSettings().enabled;
+
+function promptName(kind, i) {
+    const set = PROMPT_SETS[kind];
+    return (getSettings()[set.list][i]?.name || '').trim() || (i === 0 ? 'Default' : `Prompt ${i + 1}`);
+}
+
+function getActivePromptText(kind) {
+    const set = PROMPT_SETS[kind];
+    const s = getSettings();
+    const text = s[set.list][s[set.active]]?.text;
+    return (typeof text === 'string' && text.trim()) ? text : set.def;
+}
+
+/* ---------- 그룹챗 / 대상 캐릭터 ---------- */
+
+let selectedGroupAvatar = null;
+
+function getChatContextKey() {
     const ctx = getContext();
     if (ctx.groupId) {
-        const group = ctx.groups?.find(g => String(g.id) === String(ctx.groupId));
-        return { key: `group:${ctx.groupId}`, name: group?.name ?? `Group ${ctx.groupId}`, isGroup: true };
+        const members = getGroupMembers().map(m => m.avatar).join(',');
+        return `group:${ctx.groupId}|${members}`;
     }
-    if (ctx.characterId !== undefined && ctx.characterId !== null) {
-        const ch = ctx.characters?.[ctx.characterId];
-        if (ch?.avatar) return { key: ch.avatar, name: ch.name, isGroup: false };
+    const c = curChar();
+    return c ? `char:${c.ch.avatar}` : null;
+}
+
+function getPanelTargetChar() {
+    const c = curChar();
+    if (c) return c.ch;
+    if (!isGroupChat()) return null;
+
+    const members = getGroupMembers();
+    if (!members.length) {
+        selectedGroupAvatar = null;
+        return null;
     }
-    return null;
-}
-
-// 현재(또는 지정한) 캐릭터/그룹의 저장된 바인딩. 없으면 null
-function getCurrentBinding(target = getTarget()) {
-    return target ? (getSettings().bindings[target.key] ?? null) : null;
-}
-
-// key(캐릭터 avatar 또는 "group:<id>")만으로 켜짐 여부를 판정한다.
-// 켜짐 판정은 반드시 여기를 거친다 (b.enabled 만 보면 기본값 설정과 어긋남)
-function isKeyEnabled(key) {
-    const s = getSettings();
-    const b = s.bindings[key];
-    if (b && b.enabled !== undefined) return b.enabled !== false;
-    const val = s.enabledTargets[key];
-    if (val !== undefined) return !!val;
-    return key.startsWith('group:') ? !!s.defaultEnabledGroup : !!s.defaultEnabled;
-}
-
-function isTargetEnabled(target = getTarget()) {
-    return !!target && isKeyEnabled(target.key);
-}
-
-function setTargetEnabled(target, on) {
-    if (!target) return;
-    const s = getSettings();
-    const b = s.bindings[target.key];
-    if (b) b.enabled = !!on;
-    s.enabledTargets[target.key] = !!on;
-    saveSettings();
-}
-
-function isEmptyBinding(b) {
-    return !b.theme && b.connMode !== 'profile' && !b.profile && !b.preset && !b.source && !b.model && !b.background && !(b.qrSets ?? []).length && !(b.cssSnippets ?? []).length;
-}
-
-// 저장된 설정이 하나라도 있는지. qrNames 는 ST 쪽에 연결된 QR 세트 이름 (캐릭터용)
-function hasSavedSettings(b, qrNames = []) {
-    return (!!b && !isEmptyBinding(b)) || qrNames.length > 0;
-}
-
-// ------------------------------------------------------------------
-// Quick Reply
-// ------------------------------------------------------------------
-
-function getQrApi() {
-    return window.quickReplyApi ?? null;
-}
-
-function qrAvailable() {
-    return !!getQrApi()?.settings;
-}
-
-function listAllQrSets() {
-    return getQrApi()?.listSets().map(String) ?? [];
-}
-
-function ensureQrDom(cfg) {
-    if (cfg && !cfg.setListDom) cfg.setListDom = document.createElement('div');
-    return cfg ?? null;
-}
-
-function getCharQrConfig(target) {
-    const s = getQrApi()?.settings;
-    const cfg = s?.charConfig;
-    if (!target || target.isGroup || !cfg || s.characterConfigs?.[target.key] !== cfg) return null;
-    return ensureQrDom(cfg);
-}
-
-function getChatQrConfig() {
-    return ensureQrDom(getQrApi()?.settings?.chatConfig);
-}
-
-function qrSetNames(cfg) {
-    return (cfg?.setList ?? []).map(l => l.set?.name).filter(Boolean);
-}
-
-function syncQrConfig(cfg, names, { removeMissing = true } = {}) {
-    const api = getQrApi();
-    const current = qrSetNames(cfg);
-    for (const name of names) {
-        if (current.includes(name)) continue;
-        const set = api.getSetByName(name);
-        if (set) cfg.addSet(set, true);
+    if (selectedGroupAvatar) {
+        const hit = members.find(m => m.avatar === selectedGroupAvatar);
+        if (hit) return hit;
     }
-    if (removeMissing) removeQrNames(cfg, current.filter(n => !names.includes(n)));
-}
-
-function releaseGroupQr(names) {
-    if (!names.length || !qrAvailable()) return;
-    try {
-        removeQrNames(getChatQrConfig(), names);
-    } catch (err) {
-        console.warn(`[${EXT_NAME}] Failed to release group QR sets`, err);
-    }
-}
-
-function removeQrNames(cfg, names) {
-    const api = getQrApi();
-    if (!cfg || !api) return;
-    const current = qrSetNames(cfg);
-    for (const name of names) {
-        if (!current.includes(name)) continue;
-        const set = api.getSetByName(name);
-        if (set) cfg.removeSet(set);
-    }
-}
-
-function applyGroupQr(b, force = false) {
-    const wanted = b?.qrSets ?? [];
-    const cfg = getChatQrConfig();
-    if (!wanted.length || !cfg) return;
-
-    const key = `${getCurrentChatId()}|${wanted.join('\u0001')}`;
-    if (!force && key === lastQrKey) return;
-    lastQrKey = key;
-
-    try {
-        syncQrConfig(cfg, wanted, { removeMissing: false });
-    } catch (err) {
-        console.warn(`[${EXT_NAME}] Failed to link group QR sets`, err);
-    }
-}
-
-function scheduleQr(target, b, delay, force = false) {
-    clearTimeout(qrTimer);
-    qrTimer = setTimeout(() => {
-        if (getTarget()?.key !== target.key) return; // 그 사이 다른 채팅으로 넘어갔으면 적용하지 않음
-        if (target.isGroup) applyGroupQr(b, force);
-        refreshQrStatus();
-    }, delay);
-}
-
-// ------------------------------------------------------------------
-// 테마 / 프리셋 / 배경 / CSS 적용
-// ------------------------------------------------------------------
-
-function switchSelect($sel, wantedText) {
-    const sel = $sel[0];
-    if (!sel || !wantedText) return false;
-    if (sel.selectedOptions[0]?.textContent.trim() === wantedText) return false;
-    const opt = Array.from(sel.options).find(o => o.textContent.trim() === wantedText);
-    if (!opt) return false;
-    $sel.val(opt.value).trigger('change');
-    return true;
-}
-
-function applyTheme(name) {
-    if (switchSelect($('#themes'), name)) scheduleCssBump();
-}
-
-function applyPreset(name) {
-    if (main_api !== 'openai') return;
-    switchSelect($('#settings_preset_openai'), name);
-}
-
-const MODEL_FIELD_BY_SOURCE = {
-    makersuite: '#model_google_select',
-    custom: '#custom_model_id',
-    azure_openai: '#azure_openai_model',
-};
-
-function findModelField(source) {
-    const mapped = MODEL_FIELD_BY_SOURCE[source];
-    return (mapped && document.querySelector(mapped))
-        ?? document.querySelector(`#model_${CSS.escape(source)}_select`)
-        ?? document.querySelector(`#${CSS.escape(source)}_form select[id^="model_"]`);
-}
-
-function setModelValue(source, model) {
-    const el = findModelField(source);
-    if (!el) {
-        console.warn(`[${EXT_NAME}] Could not find a model field for source "${source}".`);
-        return false;
-    }
-    if (el.value === model) return false;
-    if (el.tagName === 'SELECT') {
-        if (!Array.from(el.options).some(o => o.value === model)) {
-            const opt = document.createElement('option');
-            opt.value = model;
-            opt.textContent = model;
-            el.append(opt);
-        }
-        $(el).val(model).trigger('change');
-    } else {
-        $(el).val(model).trigger('input').trigger('change');
-    }
-    return true;
-}
-
-let modelRunId = 0;
-
-function applyModel(b, delay = 500, notify = true) {
-    const runId = ++modelRunId;
-    const model = sanitizeModelName(b?.model);
-    if (main_api !== 'openai' || !b || (!b.source && !model)) return;
-    const name = plain(getTarget()?.name);
-    setTimeout(() => safeRun('model', () => {
-        if (runId !== modelRunId) return;
-        const $src = $('#chat_completion_source');
-        let switched = false;
-        if (b.source && $src.val() !== b.source && $src.find('option').toArray().some(o => o.value === b.source)) {
-            $src.val(b.source).trigger('change');
-            switched = true;
-        }
-
-        const finish = (modelChanged) => {
-            if (!notify || (!switched && !modelChanged)) return;
-            const label = $src.find('option:selected').text().trim() || String($src.val() ?? '');
-            const dest = plain([label, model].filter(Boolean).join(' / '));
-            toastr.info(`${name ? `${name}: ` : ''}switched to ${dest}`, EXT_NAME);
-        };
-
-        if (!model) {
-            finish(false);
-            return;
-        }
-        const source = $src.val();
-        setTimeout(() => safeRun('model', () => {
-            if (runId === modelRunId) finish(setModelValue(source, model));
-        }), switched ? 400 : 0);
-    }), delay);
-}
-
-function profilesAvailable() {
-    return !!document.getElementById('connection_profiles');
-}
-
-function applyProfile(name, notify = true) {
-    if (!name || !profilesAvailable()) return;
-    if (switchSelect($('#connection_profiles'), name) && notify) {
-        const who = plain(getTarget()?.name);
-        toastr.info(`${who ? `${who}: ` : ''}switched to profile "${plain(name)}"`, EXT_NAME);
-    }
-}
-
-function safeRun(label, fn) {
-    try { fn(); } catch (err) { console.warn(`[${EXT_NAME}] Failed to apply ${label}`, err); }
-}
-
-function applyConnection(b, { delay = 500, notify = true } = {}) {
-    const useProfile = b?.connMode === 'profile';
-    safeRun('profile', () => applyProfile(useProfile ? b.profile : '', notify));
-    safeRun('preset', () => applyPreset(useProfile ? '' : b?.preset));
-    safeRun('model', () => applyModel(useProfile ? null : b, delay, notify));
-}
-
-function isUrlValue(v) {
-    return /^(https?:|data:|\/)/i.test(v);
-}
-
-function bgValueToUrl(value) {
-    return isUrlValue(value) ? value : getBackgroundPath(value);
-}
-
-// ---- ST 배경 Lock 과 직접 연동 ----
-
-function toLockValue(value) {
-    return `url("${bgValueToUrl(value).replace(/"/g, '%22')}")`;
-}
-
-function parseLock(lock) {
-    const m = /^url\((["']?)(.*)\1\)$/.exec(lock.trim());
-    if (!m) return null;
-    const inner = m[2];
-    if (inner.startsWith('backgrounds/')) {
-        try { return decodeURIComponent(inner.slice('backgrounds/'.length)); } catch { return null; }
-    }
-    if (/^https?:/i.test(inner) || inner.startsWith('/')) return inner.replace(/%22/g, '"');
-    return null;
-}
-
-function getChatLock() {
-    return chat_metadata[BG_METADATA_KEY] ?? '';
-}
-
-function highlightLocked() {
-    $('.bg_example.locked-background').removeClass('locked-background');
-    const lock = getChatLock();
-    if (!lock) return;
-    $('.bg_example').filter(function () { return $(this).data('url') === lock; }).addClass('locked-background');
-}
-
-function setChatLock(lockValue) {
-    chat_metadata[BG_METADATA_KEY] = lockValue;
-    saveMetadataDebounced();
-    $('#bg1').css('background-image', lockValue);
-    highlightLocked();
-}
-
-function clearChatLock() {
-    delete chat_metadata[BG_METADATA_KEY];
-    saveMetadataDebounced();
-    $('#bg1').css('background-image', backgroundsModule.background_settings?.url ?? '');
-    highlightLocked();
-}
-
-function releaseLockFor(value) {
-    if (value && getChatLock() === toLockValue(value)) clearChatLock();
-}
-
-const BG_PRELOAD_MAX = 5; // 풀해상도 디코드 비트맵이라 메모리 부담이 커서 낮게 유지
-const bgPreloaded = new Map();
-
-function preloadBackground(value) {
-    if (!value || !getSettings().bgPreload) return;
-    const url = bgValueToUrl(value);
-    const existing = bgPreloaded.get(url);
-    if (existing) {
-        bgPreloaded.delete(url);
-        bgPreloaded.set(url, existing);
-        return;
-    }
-    const img = new Image();
-    img.decoding = 'async';
-    img.src = url;
-    img.decode().catch(() => {});
-    bgPreloaded.set(url, img);
-    while (bgPreloaded.size > BG_PRELOAD_MAX) bgPreloaded.delete(bgPreloaded.keys().next().value);
-}
-
-let preloadRunId = 0;
-
-function preloadBoundBackgrounds(delay = 1500) {
-    const runId = ++preloadRunId;
-    const cur = getCurrentBinding();
-    const curBg = (cur && isTargetEnabled()) ? cur.background : '';
-    const bound = Object.entries(getSettings().bindings)
-        .filter(([key, b]) => b.background && isKeyEnabled(key))
-        .map(([, b]) => b.background);
-    const values = [...new Set([curBg, ...bound].filter(Boolean))].slice(0, BG_PRELOAD_MAX);
-    let i = 0;
-    const step = () => {
-        if (runId !== preloadRunId || i >= values.length || !getSettings().bgPreload) return;
-        preloadBackground(values[i++]);
-        setTimeout(step, 300);
-    };
-    setTimeout(step, delay);
-}
-
-function applyBackground(value) {
-    if (!value || !getCurrentChatId()) return;
-    preloadBackground(value);
-    const wanted = toLockValue(value);
-    const current = getChatLock();
-    if (current === wanted) return;
-    if (current && parseLock(current) === null) return;
-    setChatLock(wanted);
-}
-
-function syncBindingFromLock(action) {
-    const s = getSettings();
-    const target = getTarget();
-    const saved = getCurrentBinding(target);
-    if (saved?.background && isTargetEnabled(target)) {
-        const lock = getChatLock();
-        let changed = false;
-        if (lock) {
-            const file = parseLock(lock);
-            if (file && file !== saved.background) {
-                saved.background = file;
-                changed = true;
+    const chat = getContext().chat;
+    if (Array.isArray(chat)) {
+        for (let i = chat.length - 1; i >= 0; i--) {
+            const speaker = resolveMessageChar(chat[i]);
+            if (speaker && members.some(m => m.avatar === speaker.avatar)) {
+                selectedGroupAvatar = speaker.avatar;
+                return speaker;
             }
-        } else if (action === 'unlock') {
-            saved.background = '';
-            if (isEmptyBinding(saved)) delete s.bindings[target.key];
-            changed = true;
-        }
-        if (changed) {
-            saveSettings();
-            refreshBgPanel();
-            return;
         }
     }
-    updateLockStatus();
+    selectedGroupAvatar = members[0].avatar;
+    return members[0];
 }
 
-function hookBackgroundPanel() {
-    const panel = document.getElementById('Backgrounds');
-    if (!panel) {
-        console.warn(`[${EXT_NAME}] Could not find #Backgrounds, so background lock sync is disabled.`);
-        return;
-    }
-    const syncLater = debounce(syncBindingFromLock, 150);
-    panel.addEventListener('click', (e) => {
-        if (!e.target.closest('.bg_example')) return;
-        const action = e.target.closest('.jg-button')?.getAttribute('data-action') ?? '';
-        if (action && action !== 'lock' && action !== 'unlock') return;
-        syncLater(action);
-    }, true);
+function getPanelWrap() {
+    return document.getElementById(`pbj-${KEY}-settings`);
 }
 
-function commitBackground(value) {
-    const prev = getCurrentBinding()?.background || '';
-    if (prev === value) return;
-    if (!updateBinding({ background: value })) return;
-
-    if (value) applyBackground(value);
-    else releaseLockFor(prev);
-    updateLockStatus();
+function isSettingsPanelOpen() {
+    const wrap = getPanelWrap();
+    return Boolean(wrap && wrap.offsetParent !== null);
 }
 
-// 적용 중인 추가 CSS <style> 들 (목록 순서대로)
-const cssEls = new Map();
-let appliedCss = [];
+/* ---------- 인라인 감정표현 ---------- */
 
-function bumpCssToEnd() {
-    if (!appliedCss.length) return;
-    let node = document.head.lastElementChild;
-    let inPlace = true;
-    for (let i = appliedCss.length - 1; i >= 0; i--) {
-        if (appliedCss[i] !== node) { inPlace = false; break; }
-        node = node.previousElementSibling;
-    }
-    if (!inPlace) appliedCss.forEach(el => document.head.append(el));
-}
-
-const scheduleCssBump = debounce(bumpCssToEnd, 200);
-
-function applyCss(snippets = []) {
-    const ordered = [];
-    const keep = new Set();
-    for (const sn of snippets) {
-        const css = sn.css ?? '';
-        if (!sn.enabled || !css.trim()) continue;
-        let el = cssEls.get(sn.id);
-        if (!el) {
-            el = document.createElement('style');
-            el.setAttribute(CSS_TAG_ATTR, sn.id);
-            cssEls.set(sn.id, el);
-            document.head.append(el);
-        }
-        if (el.textContent !== css) el.textContent = css;
-        keep.add(sn.id);
-        ordered.push(el);
-    }
-    for (const [id, el] of cssEls) {
-        if (keep.has(id)) continue;
-        el.remove();
-        cssEls.delete(id);
-    }
-
-    const inOrder = ordered.every((el, i) =>
-        i === 0 || (ordered[i - 1].compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));
-    if (!inOrder) ordered.forEach(el => document.head.append(el));
-    appliedCss = ordered;
-}
-
-function newCssId() {
-    return 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-}
-
-function applyForCurrent(qrDelay = 700, force = false) {
-    clearTimeout(qrTimer); // 이전 대상의 QR 예약이 남아 지금 채팅에 적용되는 것을 막는다
-    const target = getTarget();
-    const saved = getCurrentBinding(target);
-    const b = (saved && isTargetEnabled(target)) ? saved : null;
-
-    safeRun('background', () => applyBackground(b?.background));
-    safeRun('theme', () => applyTheme(b?.theme));
-    safeRun('connection', () => applyConnection(b));
-    safeRun('css', () => applyCss(b?.cssSnippets));
-    if (b && target) safeRun('QR', () => scheduleQr(target, b, qrDelay, force));
-}
-
-// ------------------------------------------------------------------
-// 배경 갤러리
-// ------------------------------------------------------------------
-
-function defaultThumb(file) {
-    return `thumbnail?type=bg&file=${encodeURIComponent(file)}`;
-}
-
-function scrapeBackgrounds() {
+function parseInlineLabels(mes, availableLabels) {
+    const byLower = new Map(availableLabels.map(l => [l.toLowerCase(), l]));
     const out = [];
-    const seen = new Set();
-    document.querySelectorAll('#bg_menu_content .bg_example').forEach(el => {
-        const file = el.getAttribute('bgfile');
-        if (!file || seen.has(file)) return;
-        seen.add(file);
-
-        let thumb = el.querySelector('img')?.src ?? '';
-        if (!thumb) {
-            const inner = el.querySelector('.bg_example_img') ?? el;
-            const bg = inner.style.backgroundImage || getComputedStyle(inner).backgroundImage;
-            thumb = /url\(["']?(.*?)["']?\)/.exec(bg)?.[1] ?? '';
-        }
-        out.push({ file, thumb: thumb || defaultThumb(file) });
-    });
+    for (const mt of String(mes || '').matchAll(INLINE_TAG_RE)) {
+        const lb = byLower.get(mt[1].trim().toLowerCase());
+        if (lb) out.push(lb);
+    }
     return out;
 }
 
-async function fetchBackgroundsFromApi() {
+const baseFolderByAvatar = new Map();
+const inlineLoadTried = new Set();
+
+function getPrimaryFolderSync(ch) {
+    if (!ch) return '';
+    return getButterActiveFolder(ch) || baseFolderByAvatar.get(ch.avatar) || '';
+}
+
+function getInlineFolderOverride(ch = null) {
+    const target = ch || getPanelTargetChar();
+    return target ? (getSettings().adInlineFolders[target.avatar] || '') : '';
+}
+
+function getInlineSpritesSync(ch = null) {
+    const target = ch || getPanelTargetChar();
+    if (!target) return [];
+    const own = getInlineFolderOverride(target);
+    const folder = own || getPrimaryFolderSync(target);
+    return folder ? (spriteListCache.get(safeFolderName(folder)) || []) : [];
+}
+
+function scheduleInlineSpriteLoad(ch = null) {
+    const target = ch || getPanelTargetChar();
+    const s = getSettings();
+    if (!target || !isEnabled() || !s.adInlineEnabled || isButterCharDisabled(target)) return;
+    const key = `${target.avatar}|${getPrimaryFolderSync(target)}|${s.adInlineFolders[target.avatar] || ''}`;
+    if (inlineLoadTried.has(key)) return;
+    inlineLoadTried.add(key);
+    loadSpriteSets(target).then(() => renderAllInlineTags()).catch((e) => console.error('[PB&J Jelly] inline sprite load failed', e));
+}
+
+async function loadSpriteSets(ch) {
+    const s = getSettings();
+    let folder1 = getPrimaryFolderSync(ch);
+    if (!folder1) folder1 = (await findBaseFolder(ch)).baseFolder;
+    if (folder1) baseFolderByAvatar.set(ch.avatar, folder1);
+    const sprites1 = folder1 ? await fetchFolderSprites(folder1) : [];
+    const own = s.adInlineFolders[ch.avatar] || '';
+    const sprites2 = own ? await fetchFolderSprites(own) : sprites1;
+    return { sprites1, sprites2, own };
+}
+
+function buildInlineLabels(sprites1, sprites2) {
+    const labels1 = uniqueLabels(sprites1);
+    const labels2 = uniqueLabels(sprites2);
+    return { avail2: labels2, labels1, labels2 };
+}
+
+function fillLabelVars(text, labels1, labels2) {
+    const str1 = formatLabels(labels1);
+    const str2 = formatLabels(labels2);
+    return text
+        .replace(/\{\{label1\}\}/gi, () => str1)
+        .replace(/\{\{(?:label2|labels)\}\}/gi, () => str2);
+}
+
+function rollInlineChance(s = getSettings()) {
+    const p = Number(s.adInlineChance);
+    if (!Number.isFinite(p) || p >= 100) return true;
+    if (p <= 0) return false;
+    return Math.random() * 100 < p;
+}
+
+async function refreshInlinePrompt(roll = false) {
+    const ctx = getContext();
+    if (typeof ctx.setExtensionPrompt !== 'function') return;
+    const clear = () => ctx.setExtensionPrompt(INLINE_PROMPT_ID, '', 1, 0, false, 0);
+    const s = getSettings();
+    if (!isEnabled() || !s.adInlineEnabled) return clear();
+    const ch = getActiveSpeakingChar();
+    if (!ch || isButterCharDisabled(ch)) return clear();
     try {
-        const res = await fetch('/api/backgrounds/all', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({}),
-        });
-        if (!res.ok) throw new Error(res.statusText);
-        const data = await res.json();
-        const list = Array.isArray(data) ? data : (data.images ?? []);
-        return list
-            .map(x => typeof x === 'string' ? x : (x.filename ?? x.name ?? x.file))
-            .filter(Boolean)
-            .map(file => ({ file, thumb: defaultThumb(file) }));
+        const { sprites1, sprites2 } = await loadSpriteSets(ch);
+        if (s.adInlineSource !== 'ai') return clear();
+        const { labels1, labels2, avail2 } = buildInlineLabels(sprites1, sprites2);
+        if (!avail2.length) return clear();
+        if (roll && !rollInlineChance(s)) return clear();
+        const text = fillLabelVars(getActivePromptText('inline'), labels1, labels2);
+        ctx.setExtensionPrompt(INLINE_PROMPT_ID, text, 1, 0, false, 0);
+    } catch (e) {
+        console.error('[PB&J Jelly] inline prompt failed', e);
+        clear();
+    }
+}
+
+function buildInlineLabelMap(sprites) {
+    const byLabel = new Map();
+    for (const sp of sprites) {
+        const key = String(sp.label || '').toLowerCase();
+        let list = byLabel.get(key);
+        if (!list) {
+            list = [];
+            byLabel.set(key, list);
+        }
+        list.push(sp);
+    }
+    return byLabel;
+}
+
+function makeInlineCtx(ch = null) {
+    const target = ch || getPanelTargetChar();
+    const sprites = getInlineSpritesSync(target);
+    return {
+        ch: target,
+        own: getInlineFolderOverride(target),
+        sprites,
+        byLabel: buildInlineLabelMap(sprites),
+        multi: getButterSharedOptions().allowMultiple,
+    };
+}
+
+function resolveInlineSrc(label, m, ic) {
+    const lower = label.toLowerCase();
+    const { own, byLabel, multi } = ic;
+    if (!own && m?.extra?.expr_avatar && String(m.extra.expr_label || '').toLowerCase() === lower) {
+        return toZoomSafePath(m.extra.expr_avatar);
+    }
+    const matched = byLabel.get(lower);
+    if (!matched?.length) return null;
+    let sp = matched[0];
+    if (own && matched.length > 1 && multi) {
+        const seed = `${m?.send_date ?? ''}|${lower}`;
+        let h = 0;
+        for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) >>> 0;
+        sp = matched[h % matched.length];
+    }
+    return toZoomSafePath(sp.path);
+}
+
+function appendApiLabelImage(textEl, m, ic) {
+    const label = m.extra?.inline_label;
+    if (!label) return;
+    const existing = textEl.querySelector('img.ad-inline-img[data-ad-api]');
+    if (existing) {
+        if (existing.dataset.adLabel !== label) {
+            existing.dataset.adLabel = label;
+            existing.alt = label;
+            const src = resolveInlineSrc(label, m, ic);
+            if (src && existing.getAttribute('src') !== src) existing.setAttribute('src', src);
+        }
+        return;
+    }
+    const src = resolveInlineSrc(label, m, ic);
+    if (!src) {
+        if (!ic.sprites.length) scheduleInlineSpriteLoad(ic.ch);
+        return;
+    }
+    const img = document.createElement('img');
+    img.className = 'ad-inline-img';
+    img.dataset.adLabel = label;
+    img.dataset.adApi = '1';
+    img.alt = label;
+    img.loading = 'lazy';
+    img.setAttribute('src', src);
+    textEl.append(img);
+}
+
+function renderInlineTagsInMes(mesEl, icCache = null) {
+    const s = getSettings();
+    const textEl = mesEl?.querySelector?.('.mes_text');
+    if (!textEl) return;
+    const idAttr = mesEl.getAttribute('mesid');
+    const m = idAttr !== null ? getContext().chat?.[Number(idAttr)] : null;
+    const ch = resolveMessageChar(m);
+    const active = isEnabled() && s.adInlineEnabled && Boolean(ch) && !isButterCharDisabled(ch);
+
+    let ic = null;
+    const getIc = () => {
+        if (ic) return ic;
+        if (icCache && ch) {
+            const key = ch.avatar || ch.name || '';
+            ic = icCache.get(key);
+            if (!ic) {
+                ic = makeInlineCtx(ch);
+                icCache.set(key, ic);
+            }
+            return ic;
+        }
+        return (ic = makeInlineCtx(ch));
+    };
+
+    for (const img of textEl.querySelectorAll('img.ad-inline-img')) {
+        const src = active ? resolveInlineSrc(img.dataset.adLabel || '', m, getIc()) : null;
+        if (src) { if (img.getAttribute('src') !== src) img.setAttribute('src', src); }
+        else if (active && !getIc().sprites.length) scheduleInlineSpriteLoad(ch);
+        else img.remove();
+    }
+    if (!active || !m || m.is_user) return;
+    appendApiLabelImage(textEl, m, getIc());
+    if (!/\[expr:/i.test(textEl.textContent)) return;
+
+    const walker = document.createTreeWalker(textEl, NodeFilter.SHOW_TEXT, {
+        acceptNode: (n) => (n.parentElement?.closest('pre, code') || !/\[expr:/i.test(n.nodeValue))
+            ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+    });
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    for (const node of nodes) {
+        const frag = document.createDocumentFragment();
+        const str = node.nodeValue;
+        let last = 0;
+        for (const mt of str.matchAll(INLINE_TAG_RE)) {
+            frag.append(document.createTextNode(str.slice(last, mt.index)));
+            last = mt.index + mt[0].length;
+            const label = mt[1].trim();
+            const src = resolveInlineSrc(label, m, getIc());
+            if (src || !getIc().sprites.length) {
+                const img = document.createElement('img');
+                img.className = 'ad-inline-img';
+                img.dataset.adLabel = label;
+                img.alt = label;
+                img.loading = 'lazy';
+                if (src) img.setAttribute('src', src);
+                else scheduleInlineSpriteLoad(ch);
+                frag.append(img);
+            }
+        }
+        frag.append(document.createTextNode(str.slice(last)));
+        node.replaceWith(frag);
+    }
+}
+
+function renderInlineTagsById(msgId) {
+    if (!isEnabled() || !getSettings().adInlineEnabled) return;
+    const el = document.querySelector(`#chat .mes[mesid="${msgId}"]`);
+    if (el) renderInlineTagsInMes(el);
+}
+
+function renderAllInlineTags() {
+    const icCache = new Map();
+    document.querySelectorAll('#chat .mes').forEach((el) => renderInlineTagsInMes(el, icCache));
+}
+
+function stripInlineTags(text) {
+    const src = String(text ?? '');
+    if (!/\[expr:/i.test(src)) return src;
+    return src.replace(INLINE_TAG_RE, '').replace(/\n{3,}/g, '\n\n').trimEnd();
+}
+
+async function removeAllInlineImages() {
+    const ctx = getContext();
+    const chat = ctx.chat;
+    if (!Array.isArray(chat) || !chat.length) {
+        toastr?.info?.('No chat is open.');
+        return;
+    }
+    const hasInline = (m) => /\[expr:/i.test(String(m?.mes ?? ''))
+        || Boolean(m?.extra?.inline_label)
+        || (Array.isArray(m?.swipes) && m.swipes.some((x) => /\[expr:/i.test(String(x ?? ''))))
+        || (Array.isArray(m?.swipe_info) && m.swipe_info.some((x) => x?.extra?.inline_label));
+    const ids = [];
+    for (let i = 0; i < chat.length; i++) if (hasInline(chat[i])) ids.push(i);
+    if (!ids.length) {
+        toastr?.info?.('No inline images in this chat.');
+        return;
+    }
+    if (!confirm(`Remove inline images from ${ids.length} message(s) in this chat? This cannot be undone.`)) return;
+
+    for (const i of ids) {
+        const m = chat[i];
+        m.mes = stripInlineTags(m.mes);
+        if (Array.isArray(m.swipes)) m.swipes = m.swipes.map(stripInlineTags);
+        if (m.extra) delete m.extra.inline_label;
+        if (Array.isArray(m.swipe_info)) for (const si of m.swipe_info) if (si?.extra) delete si.extra.inline_label;
+    }
+
+    await new Promise((resolve) => requestAnimationFrame(() => {
+        for (const i of ids) {
+            try {
+                if (typeof ctx.updateMessageBlock === 'function') ctx.updateMessageBlock(i, chat[i]);
+            } catch (e) { console.error('[PB&J Jelly] inline clear redraw failed', e); }
+        }
+        document.querySelectorAll('#chat .mes_text img.ad-inline-img').forEach((img) => img.remove());
+        resolve();
+    }));
+
+    try { await ctx.saveChat?.(); } catch (e) { console.error('[PB&J Jelly] inline clear save failed', e); }
+    toastr?.success?.(`Removed inline images from ${ids.length} message(s).`);
+}
+
+function splitMessageParagraphs(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return { paras: [], sep: '\n\n' };
+    const normalized = raw.replace(/<\/(?:p|div)>/gi, '\n\n').replace(/<(?:p|div)[^>]*>/gi, '').replace(/<br\s*\/?>/gi, '\n');
+
+    const doubleBreak = normalized.split(/\n\s*\n/).map(p => p.trim()).filter(Boolean);
+    if (doubleBreak.length > 1) return { paras: doubleBreak, sep: '\n\n' };
+
+    const singleBreak = normalized.split(/\n+/).map(p => p.trim()).filter(Boolean);
+    if (singleBreak.length >= 2) return { paras: singleBreak, sep: '\n' };
+    return { paras: [raw], sep: '\n\n' };
+}
+
+function buildMessageSections(paras) {
+    const n = paras.length;
+    if (!n) return [];
+    const numSections = n <= 1 ? 1 : (n <= 4 ? 2 : (n <= 8 ? 3 : 4));
+    if (numSections === 1) {
+        return [{ num: 1, startIdx: 0, endIdx: n - 1, text: paras.join('\n\n') }];
+    }
+    const sections = [];
+    let start = 0;
+    for (let s = 0; s < numSections; s++) {
+        const remainingSections = numSections - s;
+        if (remainingSections === 1) {
+            sections.push({ num: s + 1, startIdx: start, endIdx: n - 1, text: paras.slice(start).join('\n\n') });
+            break;
+        }
+        const remainingLen = paras.slice(start).reduce((sum, p) => sum + p.length, 0);
+        const target = remainingLen / remainingSections;
+        const maxEnd = n - remainingSections;
+        let end = start;
+        let acc = paras[start].length;
+        while (end < maxEnd && acc < target) {
+            const nextAcc = acc + paras[end + 1].length;
+            if (Math.abs(nextAcc - target) <= Math.abs(acc - target)) {
+                end++;
+                acc = nextAcc;
+            } else {
+                break;
+            }
+        }
+        sections.push({ num: s + 1, startIdx: start, endIdx: end, text: paras.slice(start, end + 1).join('\n\n') });
+        start = end + 1;
+    }
+    return sections;
+}
+
+function formatSectionsForPrompt(sections) {
+    if (!sections.length) return '';
+    return sections.map(sec => `[Part ${sec.num}]\n${sec.text}`).join('\n\n');
+}
+
+function parseSectionSlotResponse(resp, labels2, sections) {
+    const raw = String(resp || '').trim();
+    if (!raw || /^none$/i.test(raw)) return [];
+    const totalParas = sections.length ? sections[sections.length - 1].endIdx + 1 : 1;
+    const sortedLabels = [...labels2].sort((a, b) => b.length - a.length);
+    const bySec = new Map();
+
+    for (const line of raw.split(/\r?\n/)) {
+        const cleaned = line.trim().replace(/^[-*•]+\s*/, '');
+        if (!cleaned) continue;
+        const re = /(?:part\s*|section\s*|paragraph\s*)?\[?(\d+)\]?[\s.:\-=]+([^\n\r,;]+?)(?=\s*(?:[,;]|\[\d+\]|$))/gi;
+        let match;
+        while ((match = re.exec(cleaned)) !== null) {
+            const secNum = parseInt(match[1], 10);
+            const tail = match[2].trim().toLowerCase();
+            if (bySec.has(secNum)) continue;
+            if (/^\[?none\]?$/i.test(tail)) {
+                bySec.set(secNum, null);
+                continue;
+            }
+            const found = sortedLabels.find(lb => tail === lb.toLowerCase()) || sortedLabels.find(lb => tail.includes(lb.toLowerCase()));
+            if (found) bySec.set(secNum, found);
+        }
+    }
+
+    const results = [];
+    let prevLabelLower = '';
+    const orderedSecs = [...bySec.keys()].sort((a, b) => a - b);
+    for (const secNum of orderedSecs) {
+        const label = bySec.get(secNum);
+        if (!label) continue;
+        const lower = label.toLowerCase();
+        if (lower === prevLabelLower) continue;
+        prevLabelLower = lower;
+        const sec = sections.find(s => s.num === secNum) || sections[Math.min(sections.length - 1, Math.max(0, secNum - 1))];
+        const p = sec ? sec.endIdx + 1 : totalParas;
+        results.push({ p, label });
+    }
+
+    if (!results.length && !bySec.size) {
+        const lowerResp = raw.toLowerCase();
+        const found = sortedLabels.find(lb => lowerResp.includes(lb.toLowerCase()));
+        if (found) results.push({ p: totalParas, label: found });
+    }
+
+    return results;
+}
+
+function insertInlineTagsIntoParagraphs(text, placements) {
+    if (!placements || !placements.length) return text;
+    const raw = String(text || '');
+    if (/\[expr:/i.test(raw)) return raw;
+
+    const { paras, sep } = splitMessageParagraphs(raw);
+    if (!paras.length) return raw;
+
+    const tagMap = new Map();
+    for (const item of placements) {
+        if (!item || !item.label) continue;
+        const pIdx = Math.max(0, Math.min(paras.length - 1, (item.p || paras.length) - 1));
+        if (!tagMap.has(pIdx)) tagMap.set(pIdx, []);
+        tagMap.get(pIdx).push(`[expr:${item.label}]`);
+    }
+
+    const resultParas = paras.map((p, idx) => {
+        const tags = tagMap.get(idx);
+        if (!tags || !tags.length) return p;
+        return `${p.trimEnd()}\n${tags.join('\n')}`;
+    });
+
+    return resultParas.join(sep);
+}
+
+const inlineApiPending = new WeakSet();
+async function classifyInlineViaApi(msgId, deferApply = false) {
+    const s = getSettings();
+    if (!isEnabled() || !s.adInlineEnabled || s.adInlineSource === 'ai') return;
+    const ctx = getContext();
+    const targetChat = ctx.chat;
+    const m = targetChat?.[msgId];
+    const ch = resolveMessageChar(m);
+    if (!ch || isButterCharDisabled(ch) || !m?.mes || inlineApiPending.has(m)) return;
+    if (s.adInlineSource === 'main' && typeof ctx.generateRaw !== 'function') return;
+
+    inlineApiPending.add(m);
+    try {
+        const { sprites1, sprites2 } = await loadSpriteSets(ch);
+        const { labels1, labels2, avail2 } = buildInlineLabels(sprites1, sprites2);
+        if (!avail2.length) return;
+
+        const text = plainMessageText(m);
+        if (!text) return;
+        const { paras } = splitMessageParagraphs(text);
+        const sections = buildMessageSections(paras);
+        const promptInput = formatSectionsForPrompt(sections);
+        if (!promptInput) return;
+
+        const sysPrompt = fillLabelVars(getActivePromptText('inlineLlm'), labels1, labels2);
+        const raw = s.adInlineSource === 'direct'
+            ? await callDirectClassifierApi(sysPrompt, promptInput, { provider: s.adInlineDirectProvider, model: s.adInlineDirectModel })
+            : await withTimeout(ctx.generateRaw({ prompt: promptInput, systemPrompt: sysPrompt }), GENERATE_RAW_TIMEOUT_MS, 'generateRaw(inline)');
+        const resp = String(raw || '').trim();
+
+        if (getContext().chat !== targetChat || targetChat[msgId] !== m) return;
+
+        const placements = parseSectionSlotResponse(resp, labels2, sections);
+        if (s.adInlineDropLast && s.adInlineLlmActive === 0 && placements.length >= 2 && placements[placements.length - 1].p >= paras.length) {
+            placements.pop();
+        }
+        console.log('[PB&J Jelly] inline classify:', { msgId, char: ch.name, source: s.adInlineSource, parasCount: paras.length, sectionsCount: sections.length, resp, placements });
+        if (!placements.length) return;
+
+        const ic = makeInlineCtx(ch);
+        await Promise.all(placements.map(pl => {
+            const src = resolveInlineSrc(pl.label, m, ic);
+            return src ? preloadImage(src) : Promise.resolve();
+        }));
+        if (getContext().chat !== targetChat || targetChat[msgId] !== m) return;
+
+        const apply = () => {
+            if (getContext().chat !== targetChat || targetChat[msgId] !== m) return;
+            const newMes = insertInlineTagsIntoParagraphs(m.mes, placements);
+            if (newMes !== m.mes) {
+                m.mes = newMes;
+                if (Array.isArray(m.swipes) && m.swipe_id !== undefined && m.swipes[m.swipe_id] !== undefined) {
+                    m.swipes[m.swipe_id] = newMes;
+                }
+                saveChatSoon();
+                try {
+                    if (typeof ctx.updateMessageBlock === 'function') {
+                        ctx.updateMessageBlock(msgId, m);
+                    }
+                } catch (e) {
+                    console.error('[PB&J Jelly] updateMessageBlock failed', e);
+                }
+            }
+            renderInlineTagsById(msgId);
+        };
+        if (deferApply) return apply;
+        apply();
     } catch (err) {
-        console.warn(`[${EXT_NAME}] Failed to fetch backgrounds from the API`, err);
-        return [];
+        console.error('[PB&J Jelly] inline classify failed', err);
+    } finally {
+        inlineApiPending.delete(m);
     }
 }
 
-let backgroundListSig = '';
+/* ---------- 설정 패널 헬퍼 ---------- */
 
-async function loadBackgrounds(force = false) {
-    // 개수만 비교하면 이름 변경/교체를 놓치므로 파일명 목록으로 비교
-    const sig = Array.from(document.querySelectorAll('#bg_menu_content .bg_example'), (el) => el.getAttribute('bgfile') ?? '').join('\u0001');
-    if (!force && backgroundList.length && sig === backgroundListSig) return backgroundList;
+let folderRefreshToken = 0;
 
-    let items = scrapeBackgrounds();
-    if (!items.length) {
-        items = await fetchBackgroundsFromApi();
-    }
-    backgroundList = items;
-    backgroundListSig = sig;
-    return items;
+function setDisabled(box, off) {
+    if (!box) return;
+    box.classList.toggle('pbj-disabled', off);
+    for (const f of box.querySelectorAll('input, textarea, select, button')) f.disabled = off;
 }
 
-const bgItems = new Map();
-let bgItemsSource = null;
-let bgEmptyEl = null;
-let markedBgEl = null;
+function syncInlineSourceVisibility(wrap) {
+    const source = getSettings().adInlineSource;
+    const directSub = wrap.querySelector('#ad_inline_direct_sub');
+    if (directSub) directSub.hidden = source !== 'direct';
+    const llmEditor = wrap.querySelector('#ad_inline_llm_editor');
+    if (llmEditor) llmEditor.hidden = source === 'ai';
+    const aiEditor = wrap.querySelector('#ad_inline_prompt_editor');
+    if (aiEditor) aiEditor.hidden = source !== 'ai';
+}
 
-function ensureBgItems(grid) {
-    if (bgItemsSource === backgroundList) return;
-    bgItemsSource = backgroundList;
-    bgItems.clear();
-    markedBgEl = null;
+function populateDirectProviders(wrap, selectId = 'ad_inline_provider', savedKey = 'adInlineDirectProvider') {
+    const provEl = wrap.querySelector('#' + selectId);
+    if (!provEl) return;
+    const stSelect = document.getElementById('chat_completion_source');
+    const saved = getSettings()[savedKey] || 'makersuite';
 
-    const frag = document.createDocumentFragment();
-    for (const { file, thumb } of backgroundList) {
-        const item = document.createElement('div');
-        item.className = 'cb-bg-item';
-        item.dataset.file = file;
-        item.title = file;
+    if (stSelect && stSelect.options.length) {
+        fillSelect(provEl, [...stSelect.options].map(opt => [opt.value, opt.textContent]));
+    }
+    if ([...provEl.options].some(o => o.value === saved)) {
+        provEl.value = saved;
+    }
+}
+
+function fillInlineFolderSelect(wrap, folderOptions, selected, count) {
+    const el = wrap.querySelector('#ad_inline_folder');
+    const statusEl = wrap.querySelector('#ad_inline_folder_status');
+    if (!el) return;
+    const opts = [['', 'Same as Butter Image Folder'], ...folderOptions];
+    if (selected && !opts.some(([v]) => v === selected)) opts.push([selected, `📁 ${selected}`]);
+    fillSelect(el, opts, selected);
+    if (statusEl) {
+        statusEl.textContent = selected
+            ? `Inline folder: ${selected} (${count})`
+            : `Using Butter Image Folder (${count})`;
+    }
+}
+
+function renderGroupMemberPicker(wrap) {
+    const box = wrap.querySelector('#ad_inline_group_wrap');
+    const listEl = wrap.querySelector('#ad_inline_member_list');
+    const inlineBadgeEl = wrap.querySelector('#ad_inline_member_badge');
+    if (!box || !listEl) return;
+
+    const groupMode = isGroupChat();
+    box.hidden = !groupMode;
+    if (!groupMode) {
+        if (inlineBadgeEl) { inlineBadgeEl.hidden = true; inlineBadgeEl.textContent = ''; }
+        return;
+    }
+
+    const members = getGroupMembers();
+    const target = getPanelTargetChar();
+    const s = getSettings();
+
+    listEl.replaceChildren();
+    if (!members.length) {
+        const empty = document.createElement('small');
+        empty.className = 'pbj-desc';
+        empty.textContent = 'No members in this group chat.';
+        listEl.append(empty);
+        if (inlineBadgeEl) { inlineBadgeEl.hidden = true; inlineBadgeEl.textContent = ''; }
+        return;
+    }
+
+    for (const ch of members) {
+        const active = target && ch.avatar === target.avatar;
+        const disabled = isButterCharDisabled(ch);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'pbj-jl-member-chip';
+        if (active) btn.classList.add('pbj-jl-member-active');
+        if (disabled) btn.classList.add('pbj-jl-member-off');
+        const folderHint = s.adInlineFolders[ch.avatar] ? ` (${s.adInlineFolders[ch.avatar]})` : '';
+        btn.title = `${ch.name}${folderHint}${disabled ? ' [Off in Butter]' : ''}`;
 
         const img = document.createElement('img');
+        img.src = defaultAvatarUrl(ch);
+        img.alt = ch.name;
         img.loading = 'lazy';
-        img.decoding = 'async';
-        img.src = thumb;
 
-        const name = document.createElement('span');
-        name.className = 'cb-bg-name';
-        name.textContent = file;
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = ch.name;
 
-        item.append(img, name);
-        frag.append(item);
-        bgItems.set(file, { el: item, lower: file.toLowerCase() });
-    }
-    bgEmptyEl = document.createElement('div');
-    bgEmptyEl.className = 'cb-bg-empty';
-    bgEmptyEl.hidden = true;
-    frag.append(bgEmptyEl);
-    grid.replaceChildren(frag);
-}
-
-function renderBgGrid() {
-    const grid = document.getElementById('cb_bg_grid');
-    if (!grid) return;
-    grid.style.setProperty('--cb-cols', getSettings().bgColumns);
-    ensureBgItems(grid);
-
-    const q = $('#cb_bg_search').val().trim().toLowerCase();
-    let shown = 0;
-    for (const { el, lower } of bgItems.values()) {
-        const hide = !!q && !lower.includes(q);
-        el.hidden = hide;
-        if (!hide) shown++;
-    }
-    bgEmptyEl.hidden = shown > 0;
-    if (!shown) {
-        bgEmptyEl.textContent = backgroundList.length
-            ? 'No matching backgrounds.'
-            : 'Could not load backgrounds. Try "Reload lists".';
-    }
-    markSelected();
-}
-
-function markSelected() {
-    markedBgEl?.classList.remove('selected');
-    markedBgEl = bgItems.get(selectedBg)?.el ?? null;
-    markedBgEl?.classList.add('selected');
-}
-
-function updateBgLabel() {
-    const url = ($('#cb_bg_url').val() ?? '').trim();
-    const value = url || selectedBg;
-    $('#cb_bg_current').text(value || '(No change)');
-    const $preview = $('#cb_bg_preview');
-    if (value) {
-        $preview.css('background-image', `url(${JSON.stringify(bgValueToUrl(value))})`).show();
-    } else {
-        $preview.hide();
-    }
-}
-
-function updateLockStatus() {
-    const lock = getChatLock();
-    const text = !lock ? 'None' : (parseLock(lock) ?? '(chat-specific background)');
-    $('#cb_bg_lock_status').text(`Current chat lock: ${text}`);
-}
-
-function refreshBgUi(b) {
-    const bgValue = b?.background ?? '';
-    if (bgValue && backgroundList.some(x => x.file === bgValue)) {
-        selectedBg = bgValue;
-        $('#cb_bg_url').val('');
-    } else {
-        selectedBg = '';
-        $('#cb_bg_url').val(bgValue);
-    }
-    if (isShown(document.getElementById('cb_bg_grid'))) renderBgGrid();
-    updateBgLabel();
-    updateLockStatus();
-}
-
-function refreshBgPanel() {
-    if (!isShown(document.getElementById('cb_bg_grid'))) return updateLockStatus();
-    refreshBgUi(getCurrentBinding());
-}
-
-// ------------------------------------------------------------------
-// QR UI
-// ------------------------------------------------------------------
-
-function refreshQrStatus(force = false) {
-    const $status = $('#cb_qr_status');
-    if (!force && !isShown($status[0])) return;
-    const api = getQrApi();
-    if (!api?.settings) {
-        $status.text('Quick Reply extension not found (it may be disabled).');
-        return;
-    }
-    const target = getTarget();
-    const join = (list) => list.join(', ') || 'None';
-    const parts = [`Global: ${join(api.listGlobalSets())}`];
-    if (target && !target.isGroup) parts.push(`Character: ${join(qrSetNames(getCharQrConfig(target)))}`);
-    parts.push(`Current chat: ${join(api.listChatSets())}`);
-    $status.text(parts.join('  |  '));
-}
-
-let qrUiReady = false;
-let refreshSeq = 0;
-
-function renderQrList(target, groupSelected) {
-    const $list = $('#cb_qr_list').empty();
-    const $hint = $('#cb_qr_hint');
-    qrUiReady = false;
-
-    if (!qrAvailable()) {
-        $hint.text('');
-        refreshQrStatus(true);
-        return;
-    }
-
-    let selected;
-    if (target.isGroup) {
-        $hint.text('Groups have no Character QR sets, so checked sets are linked to the chat automatically whenever you open a chat in this group.');
-        selected = groupSelected;
-    } else {
-        $hint.text('Checked sets are applied immediately to ST\'s Character Quick Reply Set.');
-        const cfg = getCharQrConfig(target);
-        if (!cfg) {
-            $list.append($('<div class="cb-hint">').text('Character QR settings are still loading. Please try "Reload lists" in a moment.'));
-            refreshQrStatus(true);
-            return;
+        btn.append(img, nameSpan);
+        if (disabled) {
+            const offIcon = document.createElement('i');
+            offIcon.className = 'fa-solid fa-eye-slash pbj-jl-member-off-icon';
+            btn.append(offIcon);
         }
-        selected = qrSetNames(cfg);
+        btn.addEventListener('click', () => {
+            if (selectedGroupAvatar === ch.avatar) return;
+            selectedGroupAvatar = ch.avatar;
+            refreshInlineFolders();
+        });
+        listEl.append(btn);
     }
-    qrUiReady = true;
 
-    const all = listAllQrSets();
-    if (!all.length) {
-        $list.append($('<div class="cb-hint">').text('No Quick Reply sets found.'));
-    }
-    const selectedSet = new Set(selected);
-    const frag = document.createDocumentFragment();
-    for (const name of all) {
-        const label = document.createElement('label');
-        label.className = 'checkbox_label';
-        const cb = document.createElement('input');
-        cb.type = 'checkbox';
-        cb.value = name;
-        cb.checked = selectedSet.has(name);
-        const text = document.createElement('span');
-        text.textContent = name;
-        label.append(cb, text);
-        frag.append(label);
-    }
-    $list[0].append(frag);
-    refreshQrStatus(true);
-}
-
-// ------------------------------------------------------------------
-// UI
-// ------------------------------------------------------------------
-
-const selectFilledFrom = {};
-
-function makeOption(value, text) {
-    const o = document.createElement('option');
-    o.value = value;
-    o.textContent = text;
-    return o;
-}
-
-// 원본 <option> 들의 value+text 를 이어 붙인 시그니처 (개수만 비교하면 이름 변경을 놓친다)
-function optionsSignature(nodes) {
-    return Array.from(nodes, (o) => `${o.value}\u0002${o.textContent.trim()}`).join('\u0001');
-}
-
-function fillSelectFrom(selector, sourceSelector, emptyLabel, force, skipEmptyValue = false) {
-    const targetEl = document.querySelector(selector);
-    if (!targetEl) return;
-    const source = document.querySelectorAll(`${sourceSelector} option`);
-    const sig = optionsSignature(source);
-    if (!force && selectFilledFrom[selector] === sig) return;
-    selectFilledFrom[selector] = sig;
-
-    const frag = document.createDocumentFragment();
-    frag.append(makeOption('', emptyLabel));
-    for (const o of source) {
-        const text = o.textContent.trim();
-        if (text && !(skipEmptyValue && o.value === '')) frag.append(makeOption(text, text));
-    }
-    targetEl.replaceChildren(frag);
-}
-
-function fillSourceSelect(force) {
-    const targetEl = document.querySelector('#cb_source');
-    if (!targetEl) return;
-    const source = document.querySelectorAll('#chat_completion_source option');
-    const sig = optionsSignature(source);
-    if (!force && selectFilledFrom['#cb_source'] === sig) return;
-    selectFilledFrom['#cb_source'] = sig;
-
-    const frag = document.createDocumentFragment();
-    frag.append(makeOption('', '(No change)'));
-    for (const o of source) {
-        const text = o.textContent.trim();
-        if (o.value && text) frag.append(makeOption(o.value, text));
-    }
-    targetEl.replaceChildren(frag);
-}
-
-async function refreshUI(force = false, reloadBg = false, only = null) {
-    const panel = document.getElementById(`pbj-panel-${KEY}`) || document.querySelector('.char-binder-settings');
-    if (!force && !isShown(panel)) return;
-
-    const seq = ++refreshSeq;
-    const s = getSettings();
-    const target = getTarget();
-    const want = (section) => !only || only === section;
-
-    $('#cb_editor').toggle(!!target);
-    if (!target) return;
-
-    const b = getCurrentBinding(target) ?? {};
-
-    if (want('theme')) {
-        fillSelectFrom('#cb_theme', '#themes', '(No change)', reloadBg);
-        $('#cb_theme').val(b.theme ?? '');
-    }
-    if (want('conn')) {
-        const hasProfiles = profilesAvailable();
-        fillSelectFrom('#cb_profile', '#connection_profiles', '(No change)', reloadBg, true);
-        fillSelectFrom('#cb_preset', '#settings_preset_openai', '(No change)', reloadBg);
-        fillSourceSelect(reloadBg);
-        $('#cb_profile').val(b.profile ?? '');
-        $('#cb_preset').val(b.preset ?? '');
-        $('#cb_source').val(b.source ?? '');
-        $('#cb_model').val(b.model ?? '');
-        $('#cb_profile_hint').text(hasProfiles
-            ? 'Switches to this saved Connection Profile (API, model, templates, etc.).'
-            : 'The Connection Profiles extension was not found (it may be disabled).');
-        $('input[name="cb_conn_mode"][value="profile"]').prop('disabled', !hasProfiles);
-        setConnMode(hasProfiles ? (b.connMode ?? 'preset') : 'preset');
-    }
-    if (want('bg')) {
-        const bgBox = document.getElementById('cb_box_bg');
-        if (only === 'bg' || reloadBg || (bgBox && !bgBox.classList.contains('cb-collapsed'))) {
-            await loadBackgrounds(reloadBg);
-            if (seq !== refreshSeq || getTarget()?.key !== target.key) return;
-            $('#cb_bg_cols').val(s.bgColumns);
-            $('#cb_bg_preload').prop('checked', s.bgPreload);
-            refreshBgUi(b);
-        }
-    }
-    if (want('qr')) renderQrList(target, b.qrSets ?? []);
-    if (want('css')) renderCssList(b);
-}
-
-// ---- 항목별 즉시 반영 ----
-
-function updateBinding(patch) {
-    const s = getSettings();
-    const target = getTarget();
-    if (!target) return false;
-    const b = getCurrentBinding(target)
-        ?? { enabled: isTargetEnabled(target), theme: '', connMode: $('input[name="cb_conn_mode"]:checked').val() || 'preset', profile: '', preset: '', source: '', model: '', background: '', qrSets: [], cssSnippets: [] };
-    Object.assign(b, patch);
-    if (isEmptyBinding(b)) {
-        delete s.bindings[target.key];
-    } else {
-        s.bindings[target.key] = b;
-        s.enabledTargets[target.key] = b.enabled !== false;
-    }
-    saveSettings();
-    refreshTargetFn?.();
-    return true;
-}
-
-function commitTheme(value) {
-    if (!updateBinding({ theme: value })) return;
-    applyTheme(value);
-}
-
-function commitPreset(value) {
-    if (!updateBinding({ preset: value })) return;
-    applyPreset(value);
-}
-
-function commitModel(patch) {
-    if (!updateBinding(patch)) return;
-    const b = getCurrentBinding();
-    applyModel(isTargetEnabled() && b?.connMode !== 'profile' ? b : null, 0, false);
-}
-
-function commitProfile(value) {
-    if (!updateBinding({ profile: value })) return;
-    if (isTargetEnabled()) applyProfile(value, false);
-}
-
-function setConnMode(mode) {
-    const useProfile = mode === 'profile';
-    $(`input[name="cb_conn_mode"][value="${useProfile ? 'profile' : 'preset'}"]`).prop('checked', true);
-    for (const [id, off] of [['cb_conn_profile_item', !useProfile], ['cb_conn_preset_item', useProfile]]) {
-        const el = document.getElementById(id);
-        if (!el) continue;
-        el.inert = off;
-        el.classList.toggle('cb-disabled', off);
-    }
-}
-
-function commitConnMode(mode) {
-    setConnMode(mode);
-    if (!updateBinding({ connMode: mode })) return;
-    const b = getCurrentBinding();
-    applyConnection(isTargetEnabled() ? b : null, { delay: 0 });
-}
-
-// ---- 추가 CSS ----
-
-function renderCssList(b) {
-    const list = document.getElementById('cb_css_list');
-    if (!list) return;
-    const snippets = b?.cssSnippets ?? [];
-    if (!snippets.length) {
-        const empty = document.createElement('div');
-        empty.className = 'cb-css-empty';
-        empty.textContent = 'No CSS snippets yet. Use the button below to add one.';
-        list.replaceChildren(empty);
-        return;
-    }
-    const tpl = document.getElementById('cb_css_card_tpl').content.firstElementChild;
-    const frag = document.createDocumentFragment();
-    for (const sn of snippets) {
-        const card = tpl.cloneNode(true);
-        const open = openCssIds.has(sn.id);
-        card.dataset.id = sn.id;
-        card.classList.toggle('cb-open', open);
-        card.querySelector('.cb-css-title').textContent = sn.name || '(Untitled)';
-        card.querySelector('.cb-css-name-input').value = sn.name ?? '';
-        card.querySelector('.cb-css-on').checked = !!sn.enabled;
-        if (open) fillCssText($(card), sn);
-        frag.append(card);
-    }
-    list.replaceChildren(frag);
-}
-
-function fillCssText($card, sn) {
-    const ta = $card.find('.cb-css-text')[0];
-    if (ta.dataset.filled) return;
-    ta.value = sn.css;
-    ta.dataset.filled = '1';
-}
-
-function startCssRename($card) {
-    const $input = $card.find('.cb-css-name-input');
-    $input.data('orig', $input.val().trim());
-    $card.addClass('cb-renaming');
-    $input.trigger('focus').trigger('select');
-}
-
-function commitSnippet(id, patch, bindingKey) {
-    const currentKey = getTarget()?.key;
-    const key = bindingKey ?? currentKey;
-    const b = key ? getSettings().bindings[key] : null;
-    const sn = b?.cssSnippets?.find(x => x.id === id);
-    if (!sn) return;
-    Object.assign(sn, patch);
-    saveSettings();
-    if (key === currentKey) applyCss(b.cssSnippets);
-}
-
-function addCssSnippet() {
-    const target = getTarget();
-    if (!target) return;
-    const existing = getCurrentBinding(target)?.cssSnippets ?? [];
-    const sn = { id: newCssId(), name: `CSS ${existing.length + 1}`, css: '', enabled: true };
-    if (!updateBinding({ cssSnippets: [...existing, sn] })) return;
-    openCssIds.add(sn.id);
-    renderCssList(getCurrentBinding());
-    startCssRename($(`#cb_css_list .cb-css-card[data-id="${sn.id}"]`));
-}
-
-async function deleteCssSnippet(id) {
-    const sn = getCurrentBinding()?.cssSnippets?.find(x => x.id === id);
-    if (!sn) return;
-    const $msg = $('<div></div>').text(`Delete the CSS snippet "${sn.name || '(Untitled)'}"?`);
-    const ok = await new Popup($msg[0], POPUP_TYPE.CONFIRM, '', { okButton: 'Delete', cancelButton: 'Cancel' }).show();
-    if (ok !== POPUP_RESULT.AFFIRMATIVE) return;
-
-    // 팝업이 열려 있는 동안 대상이 바뀌었을 수 있으니 다시 읽는다
-    const b = getCurrentBinding();
-    if (!b?.cssSnippets?.some(x => x.id === id)) return;
-    const rest = b.cssSnippets.filter(x => x.id !== id);
-    openCssIds.delete(id);
-    updateBinding({ cssSnippets: rest });
-    applyCss(rest);
-    renderCssList(getCurrentBinding());
-}
-
-function commitQr() {
-    const target = getTarget();
-    if (!target || !qrUiReady || !qrAvailable()) return;
-    const checked = $('#cb_qr_list input:checked').map((_, el) => el.value).get();
-    try {
-        if (target.isGroup) {
-            const prev = getCurrentBinding(target)?.qrSets ?? [];
-            updateBinding({ qrSets: checked });
-            const cfg = getChatQrConfig();
-            if (cfg) {
-                removeQrNames(cfg, prev.filter(n => !checked.includes(n)));
-                syncQrConfig(cfg, checked, { removeMissing: false });
-            }
+    if (inlineBadgeEl) {
+        if (target) {
+            inlineBadgeEl.textContent = target.name;
+            inlineBadgeEl.hidden = false;
         } else {
-            const cfg = getCharQrConfig(target);
-            if (!cfg) {
-                toastr.warning('Character QR settings have not loaded yet, so the change could not be applied. Please try again in a moment.', EXT_NAME);
-                return;
-            }
-            syncQrConfig(cfg, checked);
+            inlineBadgeEl.hidden = true;
+            inlineBadgeEl.textContent = '';
         }
-    } catch (err) {
-        console.warn(`[${EXT_NAME}] Failed to apply QR sets`, err);
-        toastr.error('Something went wrong while applying QR sets. Please check the console.', EXT_NAME);
     }
-    refreshQrStatus(true);
 }
 
-async function clearBinding() {
+async function refreshInlineFolders(forceScan = false) {
+    const wrap = getPanelWrap();
+    if (!wrap) return;
     const s = getSettings();
-    const target = getTarget();
-    if (!target) return;
+    if (!forceScan && !s.adInlineEnabled && !isSettingsPanelOpen()) return;
 
-    const old = getCurrentBinding(target) ?? {};
-    delete s.bindings[target.key];
-    delete s.enabledTargets[target.key];
-    for (const sn of old.cssSnippets ?? []) openCssIds.delete(sn.id);
-    saveSettings();
+    const token = ++folderRefreshToken;
+    renderGroupMemberPicker(wrap);
 
-    releaseLockFor(old.background);
-    if (target.isGroup) releaseGroupQr(old.qrSets ?? []);
+    const ch = getPanelTargetChar();
+    const inlineFolderEl = wrap.querySelector('#ad_inline_folder');
+    const statusEl = wrap.querySelector('#ad_inline_folder_status');
 
-    applyForCurrent(0, true);
-    refreshTargetFn?.();
-    refreshUI(true);
-    toastr.info(`Removed the binding for ${plain(target.name)}.`, EXT_NAME);
-}
-
-function findOrphanBindings() {
-    const ctx = getContext();
-    const avatars = new Set(ctx.characters.map(c => c.avatar));
-    const groups = ctx.groups ?? [];
-    const groupIds = new Set(groups.map(g => String(g.id)));
-    return Object.keys(getSettings().bindings).filter(key => {
-        if (key.startsWith('group:')) {
-            return groups.length > 0 && !groupIds.has(key.slice('group:'.length));
+    if (!ch) {
+        if (inlineFolderEl) fillSelect(inlineFolderEl, [['', isGroupChat() ? 'No group members found' : 'Please open a chat first']], '');
+        if (statusEl) {
+            statusEl.textContent = isGroupChat()
+                ? 'Add members to this group chat to configure their inline folders.'
+                : 'Open a character or group chat to load folders.';
         }
-        return !avatars.has(key);
-    });
-}
-
-async function cleanupOrphanBindings() {
-    if (!getContext().characters.length) {
-        toastr.warning('The character list has not loaded yet. Please try again in a moment.', EXT_NAME);
-        return;
-    }
-    const orphans = findOrphanBindings();
-    if (!orphans.length) {
-        toastr.info('Nothing to clean up.', EXT_NAME);
         return;
     }
 
-    const $content = createPopupContent('Clean Up Leftover Settings');
-    $content.append($('<div class="cb-menu-hint"></div>').text(`Remove saved settings for ${orphans.length} deleted character(s) or group(s)?`));
-    const $list = $('<div class="cb-orphan-list"></div>').appendTo($content);
-    for (const key of orphans) {
-        const label = key.startsWith('group:') ? `Group (${key.slice('group:'.length)})` : key.replace(/\.[^.]+$/, '');
-        $list.append($('<div></div>').text(label));
-    }
+    const [{ baseFolder, groups }, allFolders] = await Promise.all([
+        fetchAllSpriteGroups(ch),
+        (forceScan || isSettingsPanelOpen()) ? discoverAllSpriteFolders(forceScan) : getCachedSpriteFolders(),
+    ]);
+    if (token !== folderRefreshToken) return;
 
-    const ok = await new Popup($content[0], POPUP_TYPE.CONFIRM, '', {
-        okButton: 'Clean up', cancelButton: 'Cancel', allowVerticalScrolling: true,
-    }).show();
-    if (ok !== POPUP_RESULT.AFFIRMATIVE) return;
+    if (baseFolder) baseFolderByAvatar.set(ch.avatar, baseFolder);
+    const activeFolder = getPrimaryFolderSync(ch) || baseFolder;
+    const activeSprites = activeFolder ? await fetchFolderSprites(activeFolder) : [];
+    if (token !== folderRefreshToken) return;
 
-    const s = getSettings();
-    const shown = new Set(orphans);
-    const stale = findOrphanBindings().filter(key => shown.has(key));
-    for (const key of stale) {
-        delete s.bindings[key];
-        delete s.enabledTargets[key];
-    }
-    saveSettings();
-    toastr.success(`Removed ${stale.length} leftover setting(s).`, EXT_NAME);
-}
-
-const PANEL_HTML = `
-<div id="cb_editor">
-    <fieldset data-cb-section="theme" data-cb-icon="fa-solid fa-palette" data-cb-label="UI Theme" class="cb-box">
-        <legend><i class="fa-solid fa-palette"></i>UI Theme</legend>
-        <div class="cb-item">
-            <select id="cb_theme" class="text_pole"></select>
-        </div>
-    </fieldset>
-
-    <fieldset data-cb-section="conn" data-cb-icon="fa-solid fa-plug" data-cb-label="Connection" class="cb-box">
-        <legend><i class="fa-solid fa-plug"></i>Connection</legend>
-        <div class="cb-item">
-            <div class="cb-mode">
-                <label class="cb-mode-opt"><input type="radio" name="cb_conn_mode" value="profile"><span>Connection Profile</span></label>
-                <label class="cb-mode-opt"><input type="radio" name="cb_conn_mode" value="preset" checked><span>Preset + Model</span></label>
-            </div>
-            <small class="cb-desc">Only the selected mode is applied. Settings in the other mode are kept but ignored.</small>
-        </div>
-        <div class="cb-item" id="cb_conn_profile_item">
-            <div class="cb-sub-title">Connection Profile</div>
-            <select id="cb_profile" class="text_pole"></select>
-            <small id="cb_profile_hint" class="cb-hint"></small>
-        </div>
-        <div class="cb-item" id="cb_conn_preset_item">
-            <div class="cb-sub-title">Preset + Model</div>
-            <select id="cb_preset" class="text_pole"></select>
-            <select id="cb_source" class="text_pole"></select>
-            <input id="cb_model" class="text_pole" type="text" autocomplete="off"
-                   placeholder="Model name (type the provider's model ID exactly)" />
-            <small class="cb-hint">Chat Completion only. Applied in this order: preset, source, model. Leave the source on "(No change)" to enter a model for whichever source is active.</small>
-        </div>
-    </fieldset>
-
-    <fieldset data-cb-section="bg" data-cb-icon="fa-solid fa-image" data-cb-label="Background" id="cb_box_bg" class="cb-box cb-collapsible cb-collapsed">
-        <legend class="cb-toggle" tabindex="0" role="button" aria-expanded="false"><i class="fa-solid fa-image"></i>Background<i class="fa-solid fa-chevron-right cb-chevron"></i></legend>
-        <div class="cb-item">
-            <div id="cb_bg_preview" class="cb-bg-preview"></div>
-            <div class="cb-bg-selected">Selected: <b id="cb_bg_current"></b></div>
-            <div class="cb-row">
-                <input id="cb_bg_search" class="text_pole" type="text" placeholder="Search backgrounds..." />
-                <input id="cb_bg_cols" type="range" min="2" max="5" step="1" title="Thumbnail size (columns)" />
-            </div>
-            <div id="cb_bg_grid" class="cb-bg-grid"></div>
-            <input id="cb_bg_url" class="text_pole" type="text"
-                   placeholder="Or enter an image URL directly (takes priority if filled)" />
-            <small id="cb_bg_lock_status" class="cb-hint"></small>
-        </div>
-        <div class="cb-item">
-            <label class="cb-opt" for="cb_bg_preload">
-                <span class="cb-opt-title">Preload backgrounds</span>
-                <span class="cb-switch"><input type="checkbox" id="cb_bg_preload"><span class="cb-slider"></span></span>
-            </label>
-            <small class="cb-desc">Keeps bound background images loaded in memory (up to the 5 most recent) so backgrounds switch faster when you change characters. Note: this uses extra memory.</small>
-        </div>
-        <small class="cb-desc cb-fold-hint">Choose a background image and preview it.</small>
-    </fieldset>
-
-    <fieldset data-cb-section="qr" data-cb-icon="fa-solid fa-bolt" data-cb-label="Quick Reply Sets" id="cb_box_qr" class="cb-box cb-collapsible cb-collapsed">
-        <legend class="cb-toggle" tabindex="0" role="button" aria-expanded="false"><i class="fa-solid fa-bolt"></i>Quick Reply Sets<i class="fa-solid fa-chevron-right cb-chevron"></i></legend>
-        <div class="cb-item">
-            <small id="cb_qr_status" class="cb-hint"></small>
-            <div id="cb_qr_list" class="cb-qr-list"></div>
-            <small id="cb_qr_hint" class="cb-hint"></small>
-        </div>
-        <small class="cb-desc cb-fold-hint">Quick Reply sets to link to this character.</small>
-    </fieldset>
-
-    <fieldset data-cb-section="css" data-cb-icon="fa-solid fa-code" data-cb-label="Additional Custom CSS" class="cb-box cb-collapsible cb-collapsed">
-        <legend class="cb-toggle" tabindex="0" role="button" aria-expanded="false"><i class="fa-solid fa-code"></i>Additional Custom CSS<i class="fa-solid fa-chevron-right cb-chevron"></i></legend>
-        <div class="cb-item">
-            <template id="cb_css_card_tpl">
-                <div class="cb-css-card">
-                    <div class="cb-css-head">
-                        <div class="cb-css-name" role="button" tabindex="0">
-                            <i class="fa-solid fa-chevron-right cb-css-chevron"></i>
-                            <span class="cb-css-title"></span>
-                        </div>
-                        <input type="text" class="text_pole cb-css-name-input" placeholder="Name" />
-                        <i class="fa-solid fa-pencil cb-css-edit" role="button" tabindex="0" title="Rename"></i>
-                        <i class="fa-solid fa-trash-can cb-css-del" role="button" tabindex="0" title="Delete"></i>
-                        <span class="cb-switch"><input type="checkbox" class="cb-css-on"><span class="cb-slider"></span></span>
-                    </div>
-                    <div class="cb-css-body">
-                        <textarea class="text_pole textarea_compact cb-css-text" rows="6"
-                                  placeholder="e.g. #chat { font-family: serif; }"></textarea>
-                    </div>
-                </div>
-            </template>
-            <div id="cb_css_list" class="cb-css-list"></div>
-            <div id="cb_css_add" class="menu_button menu_button_icon cb-css-add">
-                <i class="fa-solid fa-plus"></i><span>Add CSS</span>
-            </div>
-            <small class="cb-desc">Applied after the theme's Custom CSS. If selectors match, this takes priority.</small>
-        </div>
-        <small class="cb-desc cb-fold-hint">CSS snippets that apply only to this character (applied after the theme CSS).</small>
-    </fieldset>
-
-    <fieldset class="cb-box cb-collapsible cb-collapsed">
-        <legend class="cb-toggle" tabindex="0" role="button" aria-expanded="false"><i class="fa-solid fa-sliders"></i>Other Settings<i class="fa-solid fa-chevron-right cb-chevron"></i></legend>
-        <div class="cb-item">
-            <label class="cb-opt" for="cb_default_on">
-                <span class="cb-opt-title">Default on for characters</span>
-                <span class="cb-switch"><input type="checkbox" id="cb_default_on"><span class="cb-slider"></span></span>
-            </label>
-            <small class="cb-desc">Enables Jelly automatically for characters you haven't toggled individually.</small>
-        </div>
-        <div class="cb-item">
-            <label class="cb-opt" for="cb_default_group_on">
-                <span class="cb-opt-title">Default on for groups</span>
-                <span class="cb-switch"><input type="checkbox" id="cb_default_group_on"><span class="cb-slider"></span></span>
-            </label>
-            <small class="cb-desc">Enables Jelly automatically for groups you haven't toggled individually.</small>
-        </div>
-        <small class="cb-desc cb-fold-hint">Click to expand: default activation for characters and groups.</small>
-    </fieldset>
-
-    <div class="cb-buttons">
-        <div id="cb_clear" class="menu_button menu_button_icon">
-            <i class="fa-solid fa-trash-can"></i><span>Delete binding</span>
-        </div>
-        <div id="cb_reload" class="menu_button menu_button_icon">
-            <i class="fa-solid fa-rotate"></i><span>Reload lists</span>
-        </div>
-    </div>
-</div>
-
-<div class="cb-buttons">
-    <div id="cb_cleanup" class="menu_button menu_button_icon" title="Remove settings left behind by deleted characters or groups">
-        <i class="fa-solid fa-broom"></i><span>Clean up leftover settings</span>
-    </div>
-</div>`;
-
-function buildUI() {
-    const wrap = document.createElement('div');
-    wrap.id = `pbj-${KEY}-settings`;
-    wrap.className = 'char-binder-settings';
-    wrap.innerHTML = PANEL_HTML;
-
-    const slot = document.getElementById(`pbj-panel-${KEY}`);
-    if (slot) {
-        slot.replaceChildren(wrap);
-    } else {
-        const host = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
-        if (!host || document.getElementById(wrap.id)) return;
-        const drawer = document.createElement('div');
-        drawer.className = 'inline-drawer';
-        drawer.innerHTML = `
-            <div class="inline-drawer-toggle inline-drawer-header">
-                <b>${EXT_NAME}</b>
-                <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
-            </div>
-            <div class="inline-drawer-content"></div>`;
-        drawer.querySelector('.inline-drawer-content').append(wrap);
-        host.append(drawer);
-    }
-
-    // 상단 카드 머리(plate.js)의 스위치를 현재 캐릭터/그룹별 적용 토글로 연결한다
-    const card = document.querySelector(`.pbj-mod[data-pbj-card="${KEY}"]`);
-    const tab = document.querySelector(`.pbj-tab[data-pbj-tab="${KEY}"]`);
-    const headTitle = card?.querySelector('.pbj-mod-head .pbj-head');
-    const headDesc = card?.querySelector('.pbj-mod-head .pbj-desc');
-    const headSwitch = card?.querySelector(`input[data-pbj-target="${KEY}"]`);
-    const body = card?.querySelector('.pbj-mod-body');
-
-    const refreshTarget = () => {
-        const target = getTarget();
-        if (!card || !headSwitch) return;
-        const on = isTargetEnabled(target);
-
-        headSwitch.disabled = !target;
-        headSwitch.checked = on;
-        card.classList.toggle('pbj-off', !on);
-        if (body) body.inert = !on;
-        tab?.classList.toggle('pbj-tab-off', !on);
-
-        if (headTitle) {
-            headTitle.textContent = target ? `Jelly :: ${target.name}` : 'Jelly :: Binder';
-        }
-        if (headDesc) {
-            headDesc.textContent = target
-                ? `Bind theme, connection, background, QR & CSS (applies to this ${target.isGroup ? 'group' : 'character'} only)`
-                : 'No character selected · Open a chat to toggle';
-        }
+    const folderOptions = [];
+    const optSeen = new Set();
+    const pushOpt = (val, label) => {
+        if (!val || optSeen.has(val)) return;
+        optSeen.add(val);
+        folderOptions.push([val, label]);
     };
-    refreshTargetFn = refreshTarget;
 
-    headSwitch?.addEventListener('change', () => {
-        const target = getTarget();
-        if (!target) return;
-        setTargetEnabled(target, headSwitch.checked);
-        refreshTarget();
-        applyForCurrent(0, true);
+    for (const f of allFolders) {
+        const prefix = f.folder.includes('/') ? '↳ ' : '📁 ';
+        const tag = f.folder === baseFolder ? ` (${isGroupChat() ? ch.name : 'current character'})` : '';
+        pushOpt(f.folder, `${prefix}${f.folder} (${f.count})${tag}`);
+    }
+    for (const g of groups) {
+        const prefix = g.folder.includes('/') ? '↳ ' : '📁 ';
+        pushOpt(g.folder, `${prefix}${g.folder} (${g.sprites.length})`);
+    }
+    if (activeFolder && !optSeen.has(activeFolder)) {
+        pushOpt(activeFolder, `📁 ${activeFolder} (${activeSprites.length})`);
+    }
+
+    const inlineOwn = s.adInlineFolders[ch.avatar] || '';
+    const inlineSprites = inlineOwn ? await fetchFolderSprites(inlineOwn) : activeSprites;
+    if (token !== folderRefreshToken) return;
+    fillInlineFolderSelect(wrap, folderOptions, inlineOwn, inlineSprites.length);
+}
+
+/* ---------- 프롬프트 탭 ---------- */
+
+function promptLoadToTextarea(wrap, kind) {
+    const set = PROMPT_SETS[kind];
+    const s = getSettings();
+    const el = wrap.querySelector('#' + set.textarea);
+    if (el) el.value = s[set.list][s[set.active]]?.text ?? '';
+}
+
+function promptSwitch(wrap, kind, n) {
+    const set = PROMPT_SETS[kind];
+    const s = getSettings();
+    if (n === s[set.active] || !s[set.list][n]) return;
+    s[set.active] = n;
+    promptLoadToTextarea(wrap, kind);
+    saveSettings();
+    renderPromptTabs(wrap, kind);
+    if (kind === 'inline') refreshInlinePrompt();
+}
+
+function promptAdd(wrap, kind) {
+    const set = PROMPT_SETS[kind];
+    const s = getSettings();
+    const cur = s[set.list][s[set.active]]?.text || set.def;
+    s[set.list].push({ name: '', text: cur });
+    s[set.active] = s[set.list].length - 1;
+    promptLoadToTextarea(wrap, kind);
+    saveSettings();
+    renderPromptTabs(wrap, kind, true);
+    if (kind === 'inline') refreshInlinePrompt();
+}
+
+function promptDelete(wrap, kind) {
+    const set = PROMPT_SETS[kind];
+    const s = getSettings();
+    if (s[set.list].length <= 1) return;
+    if (isBuiltinPromptIndex(kind, s[set.active])) return;
+    if (!confirm(`"${promptName(kind, s[set.active])}" 을(를) 삭제할까요?`)) return;
+    s[set.list].splice(s[set.active], 1);
+    s[set.active] = Math.max(0, s[set.active] - 1);
+    promptLoadToTextarea(wrap, kind);
+    saveSettings();
+    renderPromptTabs(wrap, kind);
+    if (kind === 'inline') refreshInlinePrompt();
+}
+
+function renderPromptTabs(wrap, kind, scrollToEnd = false) {
+    const set = PROMPT_SETS[kind];
+    const host = wrap.querySelector('#' + set.tabs);
+    if (!host) return;
+    if (host.contains(document.activeElement) && document.activeElement?.tagName === 'INPUT') return;
+
+    const s = getSettings();
+    const list = s[set.list];
+    const prevScroll = host.querySelector('.alterdesc-scroller')?.scrollLeft || 0;
+    host.replaceChildren();
+
+    const $row = $('<div class="ad-llm-row"></div>');
+    const $tabs = $('<div class="alterdesc-tabs"><div class="alterdesc-scroller"></div></div>');
+    const $sc = $tabs.find('.alterdesc-scroller');
+
+    list.forEach((_, i) => {
+        const $b = $('<div class="alterdesc-dot"></div>').text(String(i + 1)).attr('title', promptName(kind, i));
+        if (i === s[set.active]) $b.addClass('alterdesc-active');
+        $b.on('click', (e) => { e.preventDefault(); e.stopPropagation(); promptSwitch(wrap, kind, i); });
+        $sc.append($b);
     });
+    bindWheelScroll($sc);
 
-    tab?.addEventListener('click', () => {
-        if (!tab.classList.contains('pbj-tab-active')) return;
-        refreshTarget();
-        refreshUI(true);
+    const $add = $('<div class="alterdesc-dot alterdesc-add"><i class="fa-solid fa-plus"></i></div>')
+        .attr('title', '프롬프트 추가 (현재 프롬프트 복사)');
+    $add.on('click', (e) => { e.preventDefault(); e.stopPropagation(); promptAdd(wrap, kind); });
+    $tabs.append($add);
+    $row.append($tabs);
+
+    const $info = $('<span class="alterdesc-info"></span>');
+    $info.append($('<span class="alterdesc-name"></span>').text(promptName(kind, s[set.active])));
+    const locked = isBuiltinPromptIndex(kind, s[set.active]);
+    const $pen = $('<i class="fa-solid fa-pencil alterdesc-edit" title="이름 변경"></i>');
+    $pen.on('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const idx = s[set.active];
+        const $inp = $('<input type="text" class="text_pole alterdesc-name-input" maxlength="40">')
+            .val(list[idx]?.name || '')
+            .attr('placeholder', idx === 0 ? 'Default' : `Prompt ${idx + 1}`);
+        let done = false;
+        const commit = (save) => {
+            if (done) return;
+            done = true;
+            if (save && list[idx]) {
+                list[idx].name = String($inp.val() ?? '').trim();
+                saveSettings();
+            }
+            $inp.trigger('blur');
+            renderPromptTabs(wrap, kind);
+        };
+        $inp.on('keydown', (ev) => {
+            if (ev.key === 'Enter') { ev.preventDefault(); commit(true); }
+            else if (ev.key === 'Escape') { commit(false); }
+        }).on('blur', () => commit(true));
+        $info.empty().append($inp);
+        $inp.trigger('focus').trigger('select');
     });
+    if (!locked) $info.append($pen);
+    $row.append($info);
 
-    for (const [id, key] of [
-        ['cb_default_on', 'defaultEnabled'],
-        ['cb_default_group_on', 'defaultEnabledGroup'],
-    ]) {
-        const el = wrap.querySelector(`#${id}`);
-        el.checked = !!getSettings()[key];
+    if (list.length > 1 && !locked) {
+        const $del = $('<div class="alterdesc-dot alterdesc-del" title="이 프롬프트 삭제"><i class="fa-solid fa-trash-can"></i></div>');
+        $del.on('click', (e) => { e.preventDefault(); e.stopPropagation(); promptDelete(wrap, kind); });
+        $row.append($del);
+    }
+
+    $(host).append($row);
+
+    if (kind === 'inlineLlm') {
+        const show = s[set.active] === 0;
+        const row = wrap.querySelector('#ad_inline_droplast_row');
+        const desc = wrap.querySelector('#ad_inline_droplast_desc');
+        const btn = wrap.querySelector('#ad_inline_droplast_info_btn');
+        if (row) row.hidden = !show;
+        if (desc && !show) {
+            desc.hidden = true;
+            btn?.setAttribute('aria-expanded', 'false');
+            btn?.classList.remove('pbj-active');
+        }
+    }
+
+    requestAnimationFrame(() => restoreTabScroll(host.querySelector('.alterdesc-scroller'), prevScroll, scrollToEnd));
+}
+
+function syncInlineControls() {
+    const wrap = getPanelWrap();
+    if (!wrap) return;
+    const s = getSettings();
+
+    wrap.querySelector('#ad_inline_enable').checked = Boolean(s.adInlineEnabled);
+    const inlineEl = wrap.querySelector('#ad_inline_prompt');
+    if (inlineEl && document.activeElement !== inlineEl) inlineEl.value = s.adInlinePrompts[s.adInlineActive]?.text ?? '';
+    renderPromptTabs(wrap, 'inline');
+
+    wrap.querySelector('#ad_inline_source').value = s.adInlineSource;
+    const chanceEl = wrap.querySelector('#ad_inline_chance');
+    if (chanceEl && document.activeElement !== chanceEl) chanceEl.value = String(s.adInlineChance);
+    for (const [id, key] of [['ad_inline_w_phone', 'adInlineWidthPhone'], ['ad_inline_w_tablet', 'adInlineWidthTablet'], ['ad_inline_w_pc', 'adInlineWidthPc']]) {
+        const el = wrap.querySelector('#' + id);
+        if (el && document.activeElement !== el) el.value = String(s[key]);
+    }
+    syncInlineSourceVisibility(wrap);
+    populateDirectProviders(wrap, 'ad_inline_provider', 'adInlineDirectProvider');
+    const inlineModelEl = wrap.querySelector('#ad_inline_model');
+    if (inlineModelEl && document.activeElement !== inlineModelEl) inlineModelEl.value = s.adInlineDirectModel || '';
+    const inlineLlmEl = wrap.querySelector('#ad_inline_llm_prompt');
+    if (inlineLlmEl && document.activeElement !== inlineLlmEl) inlineLlmEl.value = s.adInlineLlmPrompts[s.adInlineLlmActive]?.text ?? '';
+    renderPromptTabs(wrap, 'inlineLlm');
+    const dropLastEl = wrap.querySelector('#ad_inline_droplast');
+    if (dropLastEl) dropLastEl.checked = Boolean(s.adInlineDropLast);
+}
+
+/* ---------- 설정 패널 UI (#pbj-panel-jelly) ---------- */
+
+const BOXES_HTML = `
+  <fieldset class="pbj-box pbj-collapsible">
+    <legend class="pbj-toggle" tabindex="0" role="button" aria-expanded="true">
+      <i class="fa-solid fa-comment-dots"></i>Inline Expression<i class="fa-solid fa-chevron-right pbj-chevron"></i>
+    </legend>
+
+    <div class="pbj-item">
+      <div class="pbj-opt pbj-opt-row">
+        <label class="pbj-opt-main" for="ad_inline_enable">
+          <span class="pbj-opt-title">Inline expression images</span>
+        </label>
+        <span class="pbj-head-btns">
+          <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_enable_info_btn"
+                  title="Show details" aria-label="Show details" aria-expanded="false">
+            <i class="fa-solid fa-circle-info"></i>
+          </button>
+          <label class="pbj-switch" for="ad_inline_enable">
+            <input type="checkbox" id="ad_inline_enable"><span class="pbj-slider"></span>
+          </label>
+        </span>
+      </div>
+      <small class="pbj-desc" id="ad_inline_enable_info" hidden>Shows an image from the folder below inside the message. Choose who picks the expression: the main AI (it writes a tag like [expr:joy] in its reply, no extra request) or a separate request to an API (one extra request per reply; the image is added at the end of the message).</small>
+
+      <div class="pbj-modes" id="ad_inline_sub" style="padding-left:0;">
+        <div class="pbj-field pbj-jl-group-box" id="ad_inline_group_wrap" hidden>
+          <div class="pbj-field-head">
+            <span class="pbj-field-name"><i class="fa-solid fa-users" style="margin-right:4px;"></i>Group Member</span>
+          </div>
+          <small class="pbj-desc">Select a member to choose their inline image folder.</small>
+          <div class="pbj-jl-member-list" id="ad_inline_member_list"></div>
+        </div>
+
+        <div class="pbj-field">
+          <div class="pbj-field-head">
+            <label class="pbj-field-name" for="ad_inline_source">Expression source</label>
+          </div>
+          <select id="ad_inline_source" class="text_pole">
+            <option value="ai">Sent with the prompt (no extra request)</option>
+            <option value="main">Main API (extra request)</option>
+            <option value="direct">Secondary API (extra request)</option>
+          </select>
+        </div>
+
+        <div class="pbj-field">
+          <div class="pbj-field-head">
+            <label class="pbj-field-name" for="ad_inline_chance">Image probability (%)</label>
+            <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_chance_info_btn"
+                    title="Show details" aria-label="Show details" aria-expanded="false">
+              <i class="fa-solid fa-circle-info"></i>
+            </button>
+          </div>
+          <small class="pbj-desc" id="ad_inline_chance_info" hidden>Chance of using an inline image for each new reply. 100 = every reply, 0 = never. For “Sent with the prompt”, the instruction is only added to the prompt when the roll succeeds.</small>
+          <input type="number" id="ad_inline_chance" class="text_pole" min="0" max="100" step="1" value="100">
+        </div>
+
+        <div class="pbj-field">
+          <div class="pbj-field-head">
+            <span class="pbj-field-name">Image width (%)</span>
+            <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_width_info_btn"
+                    title="Show details" aria-label="Show details" aria-expanded="false">
+              <i class="fa-solid fa-circle-info"></i>
+            </button>
+          </div>
+          <small class="pbj-desc" id="ad_inline_width_info" hidden>Width of inline images relative to the message text (10–100). Applied by screen size: Phone (≤600px) / Tablet (601–1024px) / PC (&gt;1024px).</small>
+          <div style="display:flex; gap:8px;">
+            <label style="flex:1;"><small>Phone</small><input type="number" id="ad_inline_w_phone" class="text_pole" min="10" max="100" step="1" value="100"></label>
+            <label style="flex:1;"><small>Tablet</small><input type="number" id="ad_inline_w_tablet" class="text_pole" min="10" max="100" step="1" value="60"></label>
+            <label style="flex:1;"><small>PC</small><input type="number" id="ad_inline_w_pc" class="text_pole" min="10" max="100" step="1" value="45"></label>
+          </div>
+        </div>
+
+        <div class="pbj-modes" id="ad_inline_direct_sub" style="padding-left:0;" hidden>
+          <label class="pbj-field" for="ad_inline_provider">
+            <span class="pbj-field-name">Provider</span>
+            <select id="ad_inline_provider" class="text_pole">
+              ${DIRECT_PROVIDER_OPTIONS}
+            </select>
+          </label>
+          <div class="pbj-field">
+            <div class="pbj-field-head">
+              <label class="pbj-field-name" for="ad_inline_model">Model</label>
+            </div>
+            <input type="text" id="ad_inline_model" class="text_pole" placeholder="e.g. gemini-2.5-flash, gpt-4o-mini">
+          </div>
+          <small class="pbj-desc">Independent from Butter’s Classifier API. Uses the API key already saved in SillyTavern for this provider.</small>
+        </div>
+
+        <div class="pbj-field">
+          <div class="pbj-field-head">
+            <label class="pbj-field-name" for="ad_inline_folder">Image Folder <small class="pbj-jl-member-badge" id="ad_inline_member_badge" hidden></small></label>
+            <span class="pbj-head-btns">
+              <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_folder_info_btn"
+                      title="Show details" aria-label="Show details" aria-expanded="false">
+                <i class="fa-solid fa-circle-info"></i>
+              </button>
+              <button type="button" class="pbj-reset" id="ad_inline_folder_refresh"
+                      title="Refresh folders" aria-label="Refresh">
+                <i class="fa-solid fa-arrows-rotate"></i>
+              </button>
+            </span>
+          </div>
+          <small class="pbj-desc" id="ad_inline_folder_info" hidden style="margin-bottom:4px;">Images in this folder are passed as <code>{{label2}}</code>.</small>
+          <small class="pbj-desc" id="ad_inline_folder_status"></small>
+          <select id="ad_inline_folder" class="text_pole" title="Image set used for inline images"></select>
+        </div>
+
+        <div class="pbj-jl-tpl-editor" id="ad_inline_llm_editor" hidden>
+          <div class="pbj-head pbj-head-row">
+            <span>LLM Prompt</span>
+            <span class="pbj-head-btns">
+              <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_llm_info_btn"
+                      title="Show details" aria-label="Show details" aria-expanded="false">
+                <i class="fa-solid fa-circle-info"></i>
+              </button>
+              <button type="button" class="pbj-reset" id="ad_inline_llm_reset" title="Reset this prompt to default" aria-label="Reset to default">
+                <i class="fa-solid fa-rotate-left"></i>
+              </button>
+            </span>
+          </div>
+          <small class="pbj-desc" id="ad_inline_llm_info" hidden>The instruction sent to the API every time an AI message arrives. The message is split into sections by length (the AI may put an image after any section, including the last one, or answer NONE for a section), and one label is chosen per section so images appear between paragraphs. You can keep several prompts and switch between them with the number tabs; only the selected one is used.</small>
+          <div id="ad_inline_llm_tabs"></div>
+          <div class="pbj-opt pbj-opt-row" id="ad_inline_droplast_row" hidden>
+            <label class="pbj-opt-main" for="ad_inline_droplast">
+              <span class="pbj-opt-title">Remove the last image</span>
+            </label>
+            <span class="pbj-head-btns">
+              <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_droplast_info_btn"
+                      title="Show details" aria-label="Show details" aria-expanded="false">
+                <i class="fa-solid fa-circle-info"></i>
+              </button>
+              <label class="pbj-switch" for="ad_inline_droplast">
+                <input type="checkbox" id="ad_inline_droplast"><span class="pbj-slider"></span>
+              </label>
+            </span>
+          </div>
+          <small class="pbj-desc" id="ad_inline_droplast_desc" hidden>When there are 2 or more images, removes the trailing image attached at the very bottom rather than inserted within the text.</small>
+          <textarea id="ad_inline_llm_prompt" class="text_pole" rows="3"></textarea>
+          <small class="pbj-desc pbj-jl-vars">Available variables: <code>{{label1}}</code>, <code>{{label2}}</code></small>
+        </div>
+
+        <div class="pbj-jl-tpl-editor" id="ad_inline_prompt_editor">
+          <div class="pbj-head pbj-head-row">
+            <span>Inline Prompt</span>
+            <span class="pbj-head-btns">
+              <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_prompt_info_btn"
+                      title="Show details" aria-label="Show details" aria-expanded="false">
+                <i class="fa-solid fa-circle-info"></i>
+              </button>
+              <button type="button" class="pbj-reset" id="ad_inline_reset" title="Reset this prompt to default" aria-label="Reset to default">
+                <i class="fa-solid fa-rotate-left"></i>
+              </button>
+            </span>
+          </div>
+          <small class="pbj-desc" id="ad_inline_prompt_info" hidden>Added to the main AI’s prompt at the bottom of the chat every time it generates a reply. It tells the AI to insert expression tags using labels from your folder (e.g. naturally placed at emotional shifts or at the end, up to 1-2 tags). You can keep several prompts and switch between them with the number tabs; only the selected one is used.</small>
+          <div id="ad_inline_tabs"></div>
+          <textarea id="ad_inline_prompt" class="text_pole" rows="4"></textarea>
+          <small class="pbj-desc pbj-jl-vars">Available variables: <code>{{label1}}</code>, <code>{{label2}}</code></small>
+          <small class="pbj-desc pbj-jl-vars">Keep the tag format <code>[expr:LABEL]</code>.</small>
+        </div>
+      </div>
+    </div>
+
+    <div class="pbj-item">
+      <button type="button" id="ad_inline_clear" class="pbj-jl-btn">Remove all inline images in this chat</button>
+    </div>
+
+    <small class="pbj-desc pbj-hint">Click to expand: inline expression source, probability, width, folder, prompt.</small>
+  </fieldset>
+`;
+
+function bindPanel(wrap) {
+    const byId = (id) => wrap.querySelector(`#${id}`);
+    const settings = getSettings();
+
+    const sync = () => {
+        const s = getSettings();
+        setDisabled(byId('ad_inline_sub'), !s.adInlineEnabled);
+    };
+
+    const bindReveal = (btnId, targetId, focusId = null) => {
+        const btn = byId(btnId);
+        const target = byId(targetId);
+        if (!btn || !target) return;
+        btn.addEventListener('click', () => {
+            const open = target.hidden;
+            target.hidden = !open;
+            btn.setAttribute('aria-expanded', String(open));
+            btn.classList.toggle('pbj-active', open);
+            if (open && focusId) byId(focusId)?.focus();
+        });
+    };
+
+    const bindToggle = (id, key, after) => {
+        const el = byId(id);
+        if (!el) return;
+        el.checked = Boolean(settings[key]);
         el.addEventListener('change', () => {
             getSettings()[key] = el.checked;
             saveSettings();
-            refreshTarget();
+            sync();
+            after?.();
         });
-    }
-
-    $('#cb_bg_preload').on('change', function () {
-        const s = getSettings();
-        s.bgPreload = $(this).prop('checked');
-        saveSettings();
-        if (s.bgPreload) {
-            preloadBackground(getCurrentBinding()?.background);
-            preloadBoundBackgrounds(0);
-        } else {
-            preloadRunId++;
-            bgPreloaded.clear();
-        }
-    });
-
-    $('#cb_bg_grid').on('click', '.cb-bg-item', function () {
-        const file = this.dataset.file;
-        selectedBg = (selectedBg === file) ? '' : file;
-        $('#cb_bg_url').val('');
-        markSelected();
-        updateBgLabel();
-        commitBackground(selectedBg);
-    });
-    $('#cb_bg_search').on('input', debounce(renderBgGrid, 150));
-    $('#cb_bg_cols').on('input', function () {
-        const cols = Number($(this).val());
-        getSettings().bgColumns = cols; // 값은 즉시 반영하고, 저장은 손을 뗀 뒤(change)에만
-        document.getElementById('cb_bg_grid')?.style.setProperty('--cb-cols', cols);
-    }).on('change', () => saveSettings());
-
-    const updateBgLabelDebounced = debounce(updateBgLabel, 400);
-    $('#cb_bg_url').on('input', () => {
-        if ($('#cb_bg_url').val().trim() && selectedBg) {
-            selectedBg = '';
-            markSelected();
-        }
-        updateBgLabelDebounced();
-    });
-    $('#cb_bg_url').on('change', () => {
-        updateBgLabel();
-        commitBackground($('#cb_bg_url').val().trim() || selectedBg);
-    });
-
-    $('#cb_theme').on('change', function () { commitTheme($(this).val()); });
-    $('#cb_preset').on('change', function () { commitPreset($(this).val()); });
-    $('#cb_profile').on('change', function () { commitProfile($(this).val()); });
-    $('input[name="cb_conn_mode"]').on('change', function () { commitConnMode($(this).val()); });
-    $('#cb_source').on('change', function () { commitModel({ source: $(this).val() }); });
-    $('#cb_model').on('change', function () {
-        const model = sanitizeModelName($(this).val());
-        $(this).val(model);
-        commitModel({ model });
-    });
-    $('#cb_qr_list').on('change', 'input[type="checkbox"]', commitQr);
-    $('#cb_css_add').on('click', addCssSnippet);
-
-    const cssTimers = {};
-    const cssPending = {};
-    const debounceCss = (id, key, patch) => {
-        const timerKey = id + key;
-        clearTimeout(cssTimers[timerKey]);
-        cssPending[timerKey] = { id, patch, bindingKey: getTarget()?.key };
-        cssTimers[timerKey] = setTimeout(() => {
-            const job = cssPending[timerKey];
-            delete cssTimers[timerKey];
-            delete cssPending[timerKey];
-            if (job) commitSnippet(job.id, job.patch, job.bindingKey);
-        }, 400);
     };
-    // 입력 직후 창을 닫아도 마지막 수정이 사라지지 않게 대기 중인 것을 즉시 확정
-    window.addEventListener('pagehide', () => {
-        for (const k of Object.keys(cssTimers)) {
-            clearTimeout(cssTimers[k]);
-            delete cssTimers[k];
-            const job = cssPending[k];
-            delete cssPending[k];
-            if (job) commitSnippet(job.id, job.patch, job.bindingKey);
-        }
-    });
-    const cardId = (el) => $(el).closest('.cb-css-card').attr('data-id');
-    $('#cb_css_list')
-        .on('click', '.cb-css-name', function () {
-            const id = cardId(this);
-            const $card = $(this).closest('.cb-css-card');
-            if ($card.toggleClass('cb-open').hasClass('cb-open')) {
-                openCssIds.add(id);
-                const sn = getCurrentBinding()?.cssSnippets?.find(x => x.id === id);
-                if (sn) fillCssText($card, sn);
-            } else {
-                openCssIds.delete(id);
-            }
-        })
-        .on('keydown', '.cb-css-name, .cb-css-del, .cb-css-edit', function (e) {
-            activateOnKey(e, () => $(this).trigger('click'));
-        })
-        .on('click', '.cb-css-del', function () { deleteCssSnippet(cardId(this)); })
-        .on('change', '.cb-css-on', function () { commitSnippet(cardId(this), { enabled: $(this).prop('checked') }); })
-        .on('click', '.cb-css-edit', function () { startCssRename($(this).closest('.cb-css-card')); })
-        .on('keydown', '.cb-css-name-input', function (e) {
-            if (e.key === 'Enter') { e.preventDefault(); this.blur(); }
-            else if (e.key === 'Escape') { e.preventDefault(); $(this).val($(this).data('orig')); this.blur(); }
-        })
-        .on('focusout', '.cb-css-name-input', function () {
-            const $input = $(this);
-            const $card = $input.closest('.cb-css-card');
-            if (!$card.hasClass('cb-renaming')) return;
-            const name = $input.val().trim();
-            const changed = name !== $input.data('orig');
-            $input.data('orig', name).val(name);
-            $card.removeClass('cb-renaming');
-            $card.find('.cb-css-title').text(name || '(Untitled)');
-            if (changed) commitSnippet(cardId(this), { name });
-        })
-        .on('input', '.cb-css-text', function () {
-            debounceCss(cardId(this), 'css', { css: $(this).val() });
-        });
 
-    $('#cb_clear').on('click', clearBinding);
-    $('#cb_cleanup').on('click', cleanupOrphanBindings);
-    $('#cb_reload').on('click', () => refreshUI(true, true));
-
-    for (const box of wrap.querySelectorAll('.cb-collapsible')) {
-        const head = box.querySelector('.cb-toggle');
+    for (const box of wrap.querySelectorAll('.pbj-collapsible')) {
+        const head = box.querySelector('.pbj-toggle');
         const toggle = () => {
-            const collapsed = box.classList.toggle('cb-collapsed');
+            const collapsed = box.classList.toggle('pbj-collapsed');
             head.setAttribute('aria-expanded', String(!collapsed));
-            if (!collapsed && box.id === 'cb_box_qr') refreshQrStatus(true);
-            if (!collapsed && box.id === 'cb_box_bg') refreshUI(true, false, 'bg');
         };
         head.addEventListener('click', toggle);
-        head.addEventListener('keydown', (e) => activateOnKey(e, toggle));
-        box.querySelector('.cb-fold-hint')?.addEventListener('click', toggle);
-    }
-
-    refreshTarget();
-}
-
-// ------------------------------------------------------------------
-// 캐릭터 편집 화면 바로가기 (별 버튼 옆 이글루 아이콘 → ST 팝업 → 항목별 설정)
-// ------------------------------------------------------------------
-
-let quickMenuBusy = false;
-
-function sectionInfo(box) {
-    const { cbSection: section, cbIcon: icon, cbLabel: label } = box.dataset;
-    return { section, icon, label };
-}
-
-function makeMenuItem(icon, label, onClick, { dim = false, note = '' } = {}) {
-    const $item = $('<div class="cb-menu-item" role="button" tabindex="0"></div>')
-        .append($('<i></i>').addClass(icon), $('<span class="cb-menu-label"></span>').text(label));
-    if (note) $item.append($('<small class="cb-menu-note"></small>').text(note));
-    if (dim) $item.addClass('cb-dim');
-    return $item
-        .on('click', onClick)
-        .on('keydown', function (e) {
-            activateOnKey(e, () => $(this).trigger('click'));
+        head.addEventListener('keydown', (e) => {
+            if (e.key !== 'Enter' && e.key !== ' ') return;
+            e.preventDefault();
+            toggle();
         });
-}
-
-async function openQuickMenu() {
-    const target = getTarget();
-    if (!target || quickMenuBusy) return;
-    if (!isTargetEnabled(target)) {
-        toastr.info(`Jelly is turned off for ${plain(target.name)}. Turn it on in the Jelly card first.`, EXT_NAME);
-        return;
-    }
-    quickMenuBusy = true;
-    try {
-        if (target.isGroup) {
-            const pick = await openGroupMenu(target);
-            if (!pick) return;
-            if (pick.kind === 'member') {
-                await importMemberBinding(pick.avatar, pick.name);
-                return;
-            }
-        }
-        await openSectionMenu(target);
-    } finally {
-        quickMenuBusy = false;
-    }
-}
-
-async function openSectionMenu(target) {
-    const $content = createPopupContent(target.name);
-    const $list = $('<div class="cb-menu-list"></div>').appendTo($content);
-
-    const popup = createMenuPopup($content);
-    let chosen = null;
-
-    document.querySelectorAll('#cb_editor > .cb-box[data-cb-section]').forEach((box) => {
-        const { section, icon, label } = sectionInfo(box);
-        makeMenuItem(icon, label, () => { chosen = section; popup.complete(POPUP_RESULT.AFFIRMATIVE); }).appendTo($list);
-    });
-
-    await popup.show();
-    if (chosen) await openSectionPopup(chosen);
-}
-
-function getGroupMembers() {
-    const ctx = getContext();
-    const group = ctx.groups?.find(g => String(g.id) === String(ctx.groupId));
-    return (group?.members ?? []).map((avatar) => {
-        const ch = ctx.characters?.find(c => c.avatar === avatar);
-        return { avatar, name: ch?.name ?? String(avatar).replace(/\.[^.]+$/, '') };
-    });
-}
-
-function getCharacterQrNames(avatar) {
-    const names = new Set(getSettings().bindings[avatar]?.qrSets ?? []);
-    const cfg = getQrApi()?.settings?.characterConfigs?.[avatar];
-    for (const l of cfg?.setList ?? []) {
-        const n = l.set?.name;
-        if (n) names.add(n);
-    }
-    return [...names];
-}
-
-async function openGroupMenu(target) {
-    const members = getGroupMembers();
-    const $content = createPopupContent(target.name);
-    $content.append($('<div class="cb-menu-hint"></div>').text('Select a member to import that character\'s settings into this group.'));
-    const $list = $('<div class="cb-menu-list"></div>').appendTo($content);
-
-    const popup = createMenuPopup($content);
-    let picked = null;
-    const pick = (value) => { picked = value; popup.complete(POPUP_RESULT.AFFIRMATIVE); };
-
-    if (!members.length) $list.append($('<div class="cb-menu-hint"></div>').text('No members.'));
-    for (const m of members) {
-        const has = hasSavedSettings(getSettings().bindings[m.avatar], getCharacterQrNames(m.avatar));
-        makeMenuItem('fa-solid fa-user', m.name, () => pick({ kind: 'member', ...m }),
-            { dim: !has, note: has ? '' : 'No settings' }).appendTo($list);
+        box.querySelector('.pbj-hint')?.addEventListener('click', toggle);
     }
 
-    $content.append($('<div class="cb-menu-sep"></div>'));
-    const $own = $('<div class="cb-menu-list"></div>').appendTo($content);
-    makeMenuItem('fa-solid fa-gear', 'This group\'s settings', () => pick({ kind: 'group' })).appendTo($own);
-
-    await popup.show();
-    return picked;
-}
-
-async function importMemberBinding(avatar, name) {
-    const target = getTarget();
-    if (!target?.isGroup) return;
-    const s = getSettings();
-    const src = s.bindings[avatar];
-    const qrNames = getCharacterQrNames(avatar);
-    const snippets = (src?.cssSnippets ?? []).map(sn => ({ ...sn, id: newCssId() }));
-    if (!hasSavedSettings(src, qrNames)) {
-        toastr.info(`${plain(name)} has no saved settings.`, EXT_NAME);
-        return;
-    }
-
-    // 이름은 카드 제작자가 정한 값이라 HTML 로 해석되면 안 된다 (.text() 로만 넣는다)
-    const $msg = $('<div></div>').append(
-        $('<span></span>').text(`Import ${name}'s settings (theme, connection, background, QR, CSS) into this group?`),
-        '<br>',
-        $('<span></span>').text("This will overwrite the group's existing settings."),
-    );
-    const ok = await new Popup($msg[0], POPUP_TYPE.CONFIRM, '', { okButton: 'Import', cancelButton: 'Cancel' }).show();
-    if (ok !== POPUP_RESULT.AFFIRMATIVE) return;
-
-    const prev = getCurrentBinding(target);
-    s.bindings[target.key] = {
-        enabled: true,
-        theme: src?.theme ?? '',
-        connMode: src?.connMode ?? 'preset',
-        profile: src?.profile ?? '',
-        preset: src?.preset ?? '',
-        source: src?.source ?? '',
-        model: src?.model ?? '',
-        background: src?.background ?? '',
-        qrSets: qrNames,
-        cssSnippets: snippets,
+    const triggerLazyScan = () => {
+        setTimeout(() => {
+            if (isSettingsPanelOpen()) refreshInlineFolders();
+        }, 50);
     };
-    s.enabledTargets[target.key] = true;
-    saveSettings();
+    document.querySelector(`.pbj-tab[data-pbj-tab="${KEY}"]`)?.addEventListener('click', triggerLazyScan);
+    wrap.closest('.inline-drawer')?.querySelector('.inline-drawer-toggle')?.addEventListener('click', triggerLazyScan);
 
-    if (!src?.background) releaseLockFor(prev?.background);
-    releaseGroupQr((prev?.qrSets ?? []).filter(n => !qrNames.includes(n)));
-
-    applyForCurrent(0, true);
-    refreshTargetFn?.();
-    await refreshUI(true);
-    toastr.success(`Imported ${plain(name)}'s settings into this group.`, EXT_NAME);
-}
-
-async function openSectionPopup(section) {
-    const target = getTarget();
-    if (!target) return;
-    await refreshUI(true, false, section);
-
-    const box = document.querySelector(`#cb_editor > .cb-box[data-cb-section="${section}"]`);
-    if (!box) return;
-    const { icon, label } = sectionInfo(box);
-
-    const ph = document.createComment('cb-placeholder');
-    box.before(ph);
-    const wasCollapsed = box.classList.contains('cb-collapsed');
-    box.classList.remove('cb-collapsed');
-    box.classList.add('cb-in-modal');
-
-    const $content = createPopupContent([
-        $('<i></i>').addClass(icon),
-        $('<span></span>').text(label),
-        $('<small></small>').text(target.name),
-    ]);
-    $content.append(box);
-
-    try {
-        const popup = createMenuPopup($content, { wide: section === 'bg' });
-        const refreshWhenShown = (id, fn, tries = 8) => {
-            if (isShown(document.getElementById(id))) return fn();
-            if (tries > 0) setTimeout(() => refreshWhenShown(id, fn, tries - 1), 100);
-        };
-        requestAnimationFrame(() => {
-            if (section === 'bg') refreshWhenShown('cb_bg_grid', refreshBgPanel);
-            if (section === 'qr') refreshQrStatus(true);
+    const bindDirectApi = (providerId, modelId, providerKey, modelKey) => {
+        byId(providerId).addEventListener('change', (e) => {
+            const prov = String(e.target.value);
+            const s = getSettings();
+            s[providerKey] = prov;
+            const fallbackModel = getProviderDefaultModel(prov);
+            if (fallbackModel) {
+                s[modelKey] = fallbackModel;
+                byId(modelId).value = fallbackModel;
+            }
+            saveSettings();
         });
-        await popup.show();
-    } finally {
-        ph.replaceWith(box);
-        box.classList.remove('cb-in-modal');
-        box.classList.toggle('cb-collapsed', wasCollapsed);
-        box.querySelector('.cb-toggle')?.setAttribute('aria-expanded', String(!wasCollapsed));
-    }
-}
-
-function installQuickButton() {
-    const spots = [
-        ['#favorite_button', 'cb_quick_button'],
-        ['#group_favorite_button', 'cb_quick_button_group'],
-    ];
-    for (const [starSel, id] of spots) {
-        if (document.getElementById(id)) continue;
-        const $star = $(starSel);
-        if (!$star.length) {
-            console.warn(`[${EXT_NAME}] Could not find ${starSel}, so the shortcut icon was not added.`);
-            continue;
-        }
-        const $btn = $(`<div id="${id}" class="menu_button fa-solid fa-igloo interactable" tabindex="0" title="${EXT_NAME}"></div>`);
-        $btn.on('click', openQuickMenu);
-        $btn.on('keydown', function (e) {
-            activateOnKey(e, () => $(this).trigger('click'));
+        byId(modelId).addEventListener('input', (e) => {
+            getSettings()[modelKey] = String(e.target.value ?? '').trim();
+            saveSettings();
         });
-        $star.after($btn);
+    };
+
+    const bindPromptSet = (kind, resetId, after) => {
+        const set = PROMPT_SETS[kind];
+        const area = byId(set.textarea);
+        promptLoadToTextarea(wrap, kind);
+        renderPromptTabs(wrap, kind);
+        area.addEventListener('input', (e) => {
+            const st = getSettings();
+            if (st[set.list][st[set.active]]) st[set.list][st[set.active]].text = String(e.target.value ?? '');
+            saveSettings();
+            after?.();
+        });
+        byId(resetId).addEventListener('click', () => {
+            const st = getSettings();
+            const builtin = BUILTIN_PROMPTS[kind]?.[st[set.active]];
+            if (st[set.list][st[set.active]]) st[set.list][st[set.active]].text = builtin ? builtin.text : set.def;
+            promptLoadToTextarea(wrap, kind);
+            saveSettings();
+            after?.();
+        });
+    };
+
+    bindToggle('ad_inline_enable', 'adInlineEnabled', () => {
+        if (getSettings().adInlineEnabled) refreshInlineFolders();
+        refreshInlinePrompt();
+        renderAllInlineTags();
+    });
+    bindReveal('ad_inline_enable_info_btn', 'ad_inline_enable_info');
+    bindReveal('ad_inline_chance_info_btn', 'ad_inline_chance_info');
+    bindReveal('ad_inline_width_info_btn', 'ad_inline_width_info');
+    bindReveal('ad_inline_folder_info_btn', 'ad_inline_folder_info');
+    bindReveal('ad_inline_llm_info_btn', 'ad_inline_llm_info');
+    bindReveal('ad_inline_droplast_info_btn', 'ad_inline_droplast_desc');
+    bindReveal('ad_inline_prompt_info_btn', 'ad_inline_prompt_info');
+
+    bindPromptSet('inline', 'ad_inline_reset', () => refreshInlinePrompt());
+    bindPromptSet('inlineLlm', 'ad_inline_llm_reset');
+    bindDirectApi('ad_inline_provider', 'ad_inline_model', 'adInlineDirectProvider', 'adInlineDirectModel');
+    bindToggle('ad_inline_droplast', 'adInlineDropLast');
+
+    byId('ad_inline_folder_refresh').addEventListener('click', () => {
+        syncInlineControls();
+        refreshInlineFolders(true);
+    });
+
+    byId('ad_inline_source').addEventListener('change', (e) => {
+        const val = INLINE_SOURCES.includes(e.target.value) ? e.target.value : 'ai';
+        getSettings().adInlineSource = val;
+        saveSettings();
+        syncInlineSourceVisibility(wrap);
+        refreshInlinePrompt();
+    });
+
+    byId('ad_inline_chance').addEventListener('change', (e) => {
+        const n = Math.min(100, Math.max(0, Math.round(Number(e.target.value))));
+        const val = Number.isFinite(n) ? n : DEFAULTS.adInlineChance;
+        getSettings().adInlineChance = val;
+        e.target.value = String(val);
+        saveSettings();
+    });
+
+    for (const [id, key] of [['ad_inline_w_phone', 'adInlineWidthPhone'], ['ad_inline_w_tablet', 'adInlineWidthTablet'], ['ad_inline_w_pc', 'adInlineWidthPc']]) {
+        byId(id).addEventListener('change', (e) => {
+            const n = Math.min(100, Math.max(10, Math.round(Number(e.target.value))));
+            const s = getSettings();
+            s[key] = Number.isFinite(n) ? n : DEFAULTS[key];
+            e.target.value = String(s[key]);
+            applyInlineWidth(s);
+            saveSettings();
+        });
     }
+
+    byId('ad_inline_clear').addEventListener('click', () => { removeAllInlineImages(); });
+
+    byId('ad_inline_folder').addEventListener('change', async (e) => {
+        const ch = getPanelTargetChar();
+        if (!ch) return;
+        const val = String(e.target.value || '');
+        const st = getSettings();
+        if (val) st.adInlineFolders[ch.avatar] = val;
+        else delete st.adInlineFolders[ch.avatar];
+        saveSettings();
+        if (val) { try { await fetchFolderSprites(val); } catch { /* ignore */ } }
+        refreshInlineFolders();
+        await refreshInlinePrompt();
+        renderAllInlineTags();
+    });
+
+    sync();
+    syncInlineControls();
+    if (isEnabled()) refreshInlineFolders();
 }
 
-// ------------------------------------------------------------------
-// 시작
-// ------------------------------------------------------------------
+function mountSettingsPanel() {
+    const wrapId = `pbj-${KEY}-settings`;
+    if (document.getElementById(wrapId)) return;
+
+    const wrap = document.createElement('div');
+    wrap.id = wrapId;
+    wrap.className = 'pbj-settings';
+
+    const slot = document.getElementById(`pbj-panel-${KEY}`);
+    if (slot) {
+        wrap.innerHTML = BOXES_HTML;
+        slot.replaceChildren(wrap);
+    } else {
+        const host = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
+        if (!host) return;
+        wrap.innerHTML = `
+          <div class="inline-drawer">
+            <div class="inline-drawer-toggle inline-drawer-header">
+              <b>Jelly :: Inline Expressions</b>
+              <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+            </div>
+            <div class="inline-drawer-content">${BOXES_HTML}</div>
+          </div>`;
+        host.append(wrap);
+    }
+
+    bindPanel(wrap);
+}
+
+/* ---------- 초기화 ---------- */
 
 let initialized = false;
+let lastCharKey = null;
 
 export function init() {
     if (initialized) return;
     initialized = true;
+    const s = getSettings();
 
-    migrateOldSettings();
-    buildUI();
-    installQuickButton();
-    hookBackgroundPanel();
-
-    const refreshUiLater = debounce(() => refreshUI(), 800);
-    eventSource.on(event_types.CHAT_CHANGED, () => {
-        refreshTargetFn?.();
-        applyForCurrent();
-        refreshUiLater();
+    // Butter 와 연동할 브릿지 등록
+    registerJellyBridge({
+        getInlineTagLabel: (mes, availableLabels, ch = null) => {
+            if (!isEnabled()) return '';
+            const st = getSettings();
+            if (!st.adInlineEnabled || st.adInlineSource !== 'ai' || getInlineFolderOverride(ch)) return '';
+            const found = parseInlineLabels(mes, availableLabels);
+            return found.length ? found[found.length - 1] : '';
+        },
+        renderInlineTagsById,
+        onButterFoldersUpdated: () => {
+            inlineLoadTried.clear();
+            if (isEnabled()) {
+                refreshInlineFolders();
+                refreshInlinePrompt().then(renderAllInlineTags).catch((e) => console.error('[PB&J Jelly] inline refresh failed', e));
+            }
+        },
+        onButterCharToggle: () => {
+            const wrap = getPanelWrap();
+            if (wrap) renderGroupMemberPicker(wrap);
+            if (isEnabled()) {
+                renderAllInlineTags();
+                refreshInlinePrompt();
+            }
+        },
     });
-    if (event_types.APP_READY) {
-        eventSource.on(event_types.APP_READY, () => refreshTargetFn?.());
+
+    const ctx = getContext();
+    const { eventSource, event_types } = ctx;
+
+    mountSettingsPanel();
+
+    const syncCharIfNeeded = () => {
+        const key = getChatContextKey();
+        if (key !== lastCharKey) {
+            lastCharKey = key;
+            syncInlineControls();
+            refreshInlineFolders();
+            return true;
+        }
+        return false;
+    };
+
+    if (isEnabled()) {
+        syncCharIfNeeded();
+        if (s.adInlineEnabled) {
+            refreshInlinePrompt().then(renderAllInlineTags).catch((e) => console.error('[PB&J Jelly] inline refresh failed', e));
+        }
     }
 
-    applyForCurrent();
-    refreshUI();
-    preloadBoundBackgrounds();
+    // 캐릭터 변경 감지 백업 폴링
+    setInterval(() => {
+        if (!isEnabled() || document.hidden) return;
+        mountSettingsPanel();
+        if (syncCharIfNeeded() && getSettings().adInlineEnabled) {
+            refreshInlinePrompt().then(renderAllInlineTags).catch((e) => console.error('[PB&J Jelly] inline refresh failed', e));
+        }
+    }, 2000);
+
+    // 새 AI 메시지 수신 시 API 인라인 분류 + 완성본 즉시 표시(preReveal)
+    if (event_types?.MESSAGE_RECEIVED) {
+        eventSource.on(event_types.MESSAGE_RECEIVED, (id) => {
+            if (!isEnabled()) return;
+            syncCharIfNeeded();
+
+            const st = getSettings();
+            const shared = getButterSharedOptions();
+            const targetChat = getContext().chat;
+            const targetMsg = targetChat?.[id];
+            if (shared.skipSlash && isSlashMade(targetMsg)) return;
+            const targetChar = resolveMessageChar(targetMsg);
+            const isTargetChar = Boolean(targetChar && !isButterCharDisabled(targetChar));
+
+            const hasInlineAlready = Boolean(targetMsg?.extra?.inline_label || /\[expr:/i.test(String(targetMsg?.mes || '')));
+            const inlineChancePass = Boolean(st.adInlineEnabled && st.adInlineSource !== 'ai' && !hasInlineAlready && rollInlineChance(st));
+            if (!inlineChancePass || !isTargetChar) return;
+
+            const shouldHold = Boolean(shared.preReveal);
+            if (shouldHold) addMessageHold(id, 'jelly');
+
+            let holdTimer = null;
+            if (shouldHold) holdTimer = setTimeout(() => releaseMessageHold(id, 'jelly'), 6000);
+
+            classifyInlineViaApi(id, true)
+                .then((applyFn) => {
+                    if (holdTimer) {
+                        clearTimeout(holdTimer);
+                        holdTimer = null;
+                    }
+                    requestAnimationFrame(() => {
+                        if (isEnabled() && typeof applyFn === 'function') {
+                            try { applyFn(); } catch (e) { console.error('[PB&J Jelly] apply error', e); }
+                        }
+                        if (shouldHold) {
+                            requestAnimationFrame(() => releaseMessageHold(id, 'jelly'));
+                        }
+                    });
+                })
+                .catch((err) => {
+                    console.error('[PB&J Jelly] classify error', err);
+                    if (holdTimer) {
+                        clearTimeout(holdTimer);
+                        holdTimer = null;
+                    }
+                    if (shouldHold) releaseMessageHold(id, 'jelly');
+                });
+        });
+    }
+
+    // 생성 직전 인터셉터 (butterknife.js): 과거 [expr:...] 태그 제거 + 인라인 프롬프트 주입
+    registerInterceptor(async (chat, _contextSize, _abort, type) => {
+        if (!isEnabled()) return;
+        if (Array.isArray(chat)) {
+            for (const msg of chat) {
+                if (typeof msg?.mes === 'string' && /\[expr:/i.test(msg.mes)) {
+                    msg.mes = stripInlineTags(msg.mes);
+                }
+            }
+        }
+        if (type === 'quiet' || type === 'impersonate') {
+            const c = getContext();
+            if (typeof c.setExtensionPrompt === 'function') {
+                c.setExtensionPrompt(INLINE_PROMPT_ID, '', 1, 0, false, 0);
+            }
+            return;
+        }
+        await refreshInlinePrompt(true);
+    });
+
+    if (event_types?.CHAT_CHANGED) {
+        let chatChangeTimer = null;
+        eventSource.on(event_types.CHAT_CHANGED, () => {
+            if (!isEnabled()) return;
+            clearMessageHolds('jelly');
+            inlineLoadTried.clear();
+            selectedGroupAvatar = null;
+            syncCharIfNeeded();
+            clearTimeout(chatChangeTimer);
+            chatChangeTimer = setTimeout(() => {
+                if (!isEnabled()) return;
+                syncCharIfNeeded();
+                if (getSettings().adInlineEnabled) {
+                    refreshInlinePrompt().then(renderAllInlineTags).catch((e) => console.error('[PB&J Jelly] inline refresh failed', e));
+                }
+            }, 50);
+        });
+    }
+
+    if (event_types?.GROUP_UPDATED) {
+        eventSource.on(event_types.GROUP_UPDATED, () => {
+            if (!isEnabled()) return;
+            syncCharIfNeeded();
+            refreshInlineFolders();
+        });
+    }
+
+    for (const name of ['CHARACTER_MESSAGE_RENDERED', 'MESSAGE_SWIPED', 'MESSAGE_UPDATED', 'MESSAGE_EDITED']) {
+        if (event_types?.[name]) {
+            eventSource.on(event_types[name], (id) => {
+                if (!isEnabled()) return;
+                if (typeof id === 'number') {
+                    if (isMessageHeld(id)) {
+                        const el = document.querySelector(`#chat .mes[mesid="${id}"]`);
+                        if (el) el.classList.add('ad-holding');
+                        return;
+                    }
+                    renderInlineTagsById(id);
+                }
+            });
+        }
+    }
+
+    // #chat: 새 메시지 추가 시 인라인 이미지 반영
+    const chatEl = document.getElementById('chat');
+    if (chatEl) {
+        new MutationObserver((mutations) => {
+            if (!isEnabled()) return;
+            const st = getSettings();
+            if (!st.adInlineEnabled) return;
+            const addedMes = [];
+            for (let i = 0; i < mutations.length; i++) {
+                const nodes = mutations[i].addedNodes;
+                for (let j = 0; j < nodes.length; j++) {
+                    const n = nodes[j];
+                    if (n.nodeType !== 1) continue;
+                    if (n.classList.contains('mes')) {
+                        addedMes.push(n);
+                    } else if (n.childElementCount > 0) {
+                        const nested = n.querySelectorAll('.mes');
+                        for (let k = 0; k < nested.length; k++) addedMes.push(nested[k]);
+                    }
+                }
+            }
+            if (!addedMes.length) return;
+            for (const el of addedMes) {
+                const mesIdAttr = el.getAttribute('mesid');
+                const mesId = mesIdAttr !== null ? Number(mesIdAttr) : NaN;
+                if (Number.isFinite(mesId) && isMessageHeld(mesId)) {
+                    el.classList.add('ad-holding');
+                    continue;
+                }
+                if (!el.classList.contains('ad-holding')) renderInlineTagsInMes(el);
+            }
+        }).observe(chatEl, { childList: true });
+    }
+
+    // 모듈 on/off 스위치 즉시 반영
+    document.addEventListener('pbj:toggle', (e) => {
+        if (e.detail?.key !== KEY) return;
+        if (e.detail.enabled) {
+            lastCharKey = null;
+            syncCharIfNeeded();
+            if (getSettings().adInlineEnabled) {
+                refreshInlinePrompt().then(renderAllInlineTags).catch((err) => console.error('[PB&J Jelly] inline refresh failed', err));
+            }
+        } else {
+            clearMessageHolds('jelly');
+            refreshInlinePrompt();
+            renderAllInlineTags();
+        }
+    });
 }

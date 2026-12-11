@@ -1,37 +1,53 @@
-// butter.js - Butter (PB&J Character Expressions + Inline Expression + Expression Settings)
+// butter.js - Butter (PB&J Character Expressions + Expression Settings)
 // 하는 일:
 //   1) AI 메시지 감정·장면 자동 분류 (Local / Main API / Secondary API)
 //   2) 분류된 이미지를 채팅 프사 및 스탠딩/VN 영역(#expression-holder)에 표시
-//   3) 인라인 감정표현 이미지 ([expr:LABEL] 태그 또는 별도 API 구간 분할 분류)
-//   4) 캐릭터별 이미지 폴더 선택, 하위 폴더 추가, 미리보기 및 이름변경/삭제 모달
+//   3) 캐릭터별 이미지 폴더 선택, 하위 폴더 추가, 미리보기 및 이름변경/삭제 모달
 // 설정 키: getAllSettings().butter
-// 의존: settings.js, pb-shared.js, butterknife.js
+// 의존: settings.js, pb-shared.js
 
 import { getContext } from '../../../../extensions.js';
-import { oai_settings } from '../../../../openai.js';
 import { getAllSettings, saveSettings } from './settings.js';
-import { registerInterceptor } from './butterknife.js';
 import {
+    DIRECT_PROVIDER_OPTIONS,
+    GENERATE_RAW_TIMEOUT_MS,
+    addMessageHold,
     addPeanutSubfolder,
     applyChatAvatars,
     applyMessageAvatarById,
     bindWheelScroll,
+    callDirectClassifierApi,
+    clearMessageHolds,
     curChar,
     defaultAvatarUrl,
+    discoverAllSpriteFolders,
     escapeHtml,
     fetchAllSpriteGroups,
     fetchFolderSprites,
     fetchWithTimeout,
+    fillSelect,
     findBaseFolder,
-    getActiveSpeakingChar,
+    formatLabels,
     getBaseFolderCandidates,
+    getCachedSpriteFolders,
     getGroupMembers,
+    getJellyInlineTagLabel,
+    getProviderDefaultModel,
+    invalidateFolderCache,
     isCharMessage,
     isGroupChat,
+    isImagePreloaded,
+    isMessageHeld,
+    isSlashMade,
+    notifyJellyCharToggle,
+    notifyJellyFoldersUpdated,
+    notifyJellyRenderById,
+    plainMessageText,
+    preloadImage,
     registerButterBridge,
+    releaseMessageHold,
     resolveMessageChar,
     restoreTabScroll,
-    runWithConcurrency,
     safeDecode,
     safeFolderName,
     saveChatSoon,
@@ -39,19 +55,14 @@ import {
     stripExtension,
     toZoomSafePath,
     trimSlashes,
+    uniqueLabels,
+    upsertFolderCacheEntry,
+    withTimeout,
 } from './pb-shared.js';
 
 const KEY = 'butter';
-const INLINE_PROMPT_ID = 'alter_descriptions_inline';
-const INLINE_SOURCES = ['ai', 'main', 'direct'];
-const INLINE_TAG_RE = /\[expr:\s*([^\]\n]{1,60}?)\s*\]/gi;
-const GENERATE_RAW_TIMEOUT_MS = 60000;
 
 const DEFAULT_LLM_PROMPT = 'Select the single best-matching image label for the last message (character, expression, location, time of day, or scene). Output ONLY the exact label string from the list below with no explanation, quotes, or punctuation. Available labels: {{label1}}';
-const SINGLE_INLINE_PROMPT = 'At the very end of every reply, on its own new line, add exactly one expression tag in the form [expr:LABEL], where LABEL is the single best-matching label for the character\'s emotion or the scene in that reply. Choose LABEL only from this list: {{label2}}. Never explain or mention the tag in the story.';
-const DEFAULT_INLINE_PROMPT = 'When the character\'s emotion or the scene changes significantly, insert an expression tag on its own line in the form [expr:LABEL], naturally placed where the shift occurs or at the end (maximum 1-2 tags per reply, only when appropriate). Choose LABEL only from this list: {{label2}}. Never explain or mention the tag in the story.';
-const SINGLE_INLINE_LLM_PROMPT = 'Select the single best-matching image label for the last message (character, expression, location, time of day, or scene). Output ONLY the exact label string from the list below with no explanation, quotes, or punctuation. Available labels: {{label2}}';
-const DEFAULT_INLINE_LLM_PROMPT = 'The message below is divided into numbered sections ([Part 1], [Part 2], ...). For EACH section, choose the single best-matching image label for the character\'s emotion or scene in that section, or write NONE if no image fits or the emotion has not changed. You MUST output one line for every section in order, strictly formatted as:\n1: LABEL\n2: LABEL\n(Example with 4 sections:\n1: smile\n2: NONE\n3: blush\n4: surprised)\nOutput ONLY those numbered lines with no explanation. Available labels: {{label2}}';
 
 const DEFAULTS = {
     useExpressionsAvatar: false,
@@ -64,26 +75,6 @@ const DEFAULTS = {
     adDirectModel: 'gemini-2.5-flash',
     adLlmPrompts: [{ name: '', text: DEFAULT_LLM_PROMPT }],
     adLlmActive: 0,
-    adInlineEnabled: false,
-    adInlinePrompts: [
-        { name: 'Illustration Style', text: DEFAULT_INLINE_PROMPT },
-        { name: 'Single at End', text: SINGLE_INLINE_PROMPT },
-    ],
-    adInlineActive: 0,
-    adInlineDropLast: false,
-    adInlineChance: 100,
-    adInlineWidthPhone: 100,
-    adInlineWidthTablet: 60,
-    adInlineWidthPc: 45,
-    adInlineSource: 'ai',
-    adInlineDirectProvider: 'makersuite',
-    adInlineDirectModel: 'gemini-2.5-flash',
-    adInlineLlmPrompts: [
-        { name: 'Illustration Style', text: DEFAULT_INLINE_LLM_PROMPT },
-        { name: 'Single at End', text: SINGLE_INLINE_LLM_PROMPT },
-    ],
-    adInlineLlmActive: 0,
-    adInlineFolders: {},
     adFallback: '#none',
     adFallbacks: {},
     adDisabledChars: {},
@@ -96,74 +87,14 @@ const DEFAULTS = {
 
 const BOOLEAN_SETTINGS = [
     'useExpressionsAvatar', 'exprToChat', 'exprToStanding',
-    'adInlineEnabled', 'adInlineDropLast',
     'adTranslate', 'adAllowMultiple', 'adReroll', 'adPreReveal', 'adSkipSlash',
 ];
-const STRING_SETTINGS = ['adApi', 'adDirectProvider', 'adDirectModel', 'adFallback', 'adInlineDirectProvider', 'adInlineDirectModel'];
-const MAP_SETTINGS = ['adFolders', 'adInlineFolders', 'adFallbacks', 'adDisabledChars'];
+const STRING_SETTINGS = ['adApi', 'adDirectProvider', 'adDirectModel', 'adFallback'];
+const MAP_SETTINGS = ['adFolders', 'adFallbacks', 'adDisabledChars'];
 
 const PROMPT_SETS = {
     llm: { list: 'adLlmPrompts', active: 'adLlmActive', def: DEFAULT_LLM_PROMPT, textarea: 'ad_llm_prompt', tabs: 'ad_llm_tabs' },
-    inline: { list: 'adInlinePrompts', active: 'adInlineActive', def: DEFAULT_INLINE_PROMPT, textarea: 'ad_inline_prompt', tabs: 'ad_inline_tabs' },
-    inlineLlm: { list: 'adInlineLlmPrompts', active: 'adInlineLlmActive', def: DEFAULT_INLINE_LLM_PROMPT, textarea: 'ad_inline_llm_prompt', tabs: 'ad_inline_llm_tabs' },
 };
-
-const BUILTIN_PROMPTS = {
-    inline: [
-        { name: 'Illustration Style', text: DEFAULT_INLINE_PROMPT },
-        { name: 'Single at End', text: SINGLE_INLINE_PROMPT },
-    ],
-    inlineLlm: [
-        { name: 'Illustration Style', text: DEFAULT_INLINE_LLM_PROMPT },
-        { name: 'Single at End', text: SINGLE_INLINE_LLM_PROMPT },
-    ],
-};
-
-// 슬래시 명령어로 만들어진 메시지 (/sendas, /comment, /sys 등) 판별. 유저 메시지는 제외
-// (extra.model 이 'slash command' 이거나 extra.type 이 'comment')
-const SLASH_MODEL = 'slash command';
-function isSlashMade(msg) {
-    return Boolean(msg) && !msg.is_user && Boolean(msg.extra)
-        && (msg.extra.model === SLASH_MODEL || msg.extra.type === 'comment');
-}
-
-function isBuiltinPromptIndex(kind, i) {
-    return Boolean(BUILTIN_PROMPTS[kind]) && i >= 0 && i < BUILTIN_PROMPTS[kind].length;
-}
-
-function enforceBuiltinPrompts(s) {
-    for (const kind of Object.keys(BUILTIN_PROMPTS)) {
-        const set = PROMPT_SETS[kind];
-        const builtins = BUILTIN_PROMPTS[kind];
-        const list = s[set.list];
-        const isBuiltinName = (n) => builtins.some(b => b.name === n);
-        const shapeOk = builtins.every((b, i) => list[i]?.name === b.name);
-        if (shapeOk) {
-            builtins.forEach((b, i) => {
-                list[i].name = b.name;
-                if (!String(list[i].text || '').trim()) list[i].text = b.text;
-            });
-            continue;
-        }
-        const cur = list[s[set.active]];
-        const customs = list.filter(p => !isBuiltinName(p.name));
-        let newActive = 0;
-        if (cur) {
-            const bi = builtins.findIndex(b => b.name === cur.name);
-            if (bi >= 0) newActive = bi;
-            else {
-                const ci = customs.indexOf(cur);
-                newActive = ci >= 0 ? ci + builtins.length : 0;
-            }
-        }
-        const carry = (b) => {
-            const existing = list.find(p => p.name === b.name);
-            return { name: b.name, text: String(existing?.text || '').trim() ? existing.text : b.text };
-        };
-        s[set.list] = [...builtins.map(carry), ...customs];
-        s[set.active] = newActive;
-    }
-}
 
 function normalizePromptSet(s, set) {
     if (!Array.isArray(s[set.list]) || !s[set.list].length) {
@@ -176,13 +107,6 @@ function normalizePromptSet(s, set) {
     if (!Number.isInteger(s[set.active]) || s[set.active] < 0 || s[set.active] >= s[set.list].length) s[set.active] = 0;
 }
 
-function applyInlineWidth(s) {
-    const st = document.documentElement.style;
-    st.setProperty('--ad-iw-phone', s.adInlineWidthPhone + '%');
-    st.setProperty('--ad-iw-tablet', s.adInlineWidthTablet + '%');
-    st.setProperty('--ad-iw-pc', s.adInlineWidthPc + '%');
-}
-
 let normalizedSettingsRef = null;
 function getSettings() {
     const pantry = getAllSettings();
@@ -191,9 +115,6 @@ function getSettings() {
     if (s === normalizedSettingsRef) return s;
 
     normalizePromptSet(s, PROMPT_SETS.llm);
-    normalizePromptSet(s, PROMPT_SETS.inline);
-    normalizePromptSet(s, PROMPT_SETS.inlineLlm);
-    enforceBuiltinPrompts(s);
 
     for (const key of BOOLEAN_SETTINGS) {
         if (typeof s[key] !== 'boolean') s[key] = DEFAULTS[key];
@@ -205,31 +126,14 @@ function getSettings() {
         if (!s[key] || typeof s[key] !== 'object') s[key] = {};
     }
     if (!Array.isArray(s.savedSubfolders)) s.savedSubfolders = [];
-    if (!INLINE_SOURCES.includes(s.adInlineSource)) s.adInlineSource = DEFAULTS.adInlineSource;
-    s.adInlineChance = Number.isFinite(Number(s.adInlineChance))
-        ? Math.min(100, Math.max(0, Math.round(Number(s.adInlineChance))))
-        : DEFAULTS.adInlineChance;
-    for (const k of ['adInlineWidthPhone', 'adInlineWidthTablet', 'adInlineWidthPc']) {
-        const n = Number(s[k]);
-        s[k] = Number.isFinite(n) ? Math.min(100, Math.max(10, Math.round(n))) : DEFAULTS[k];
-    }
 
     normalizedSettingsRef = s;
-    applyInlineWidth(s);
     return s;
 }
 
 const isEnabled = () => !!getSettings().enabled;
 
 /* ---------- 헬퍼 ---------- */
-
-function withTimeout(promise, ms, label = 'request') {
-    let timer;
-    const timeout = new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${label} timed out (${ms}ms)`)), ms);
-    });
-    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-}
 
 function spriteFileInfo(sprite) {
     const fileName = safeDecode((sprite.path || '').split('?')[0].split('/').pop() || '');
@@ -359,31 +263,6 @@ function getLastExprAvatar(ch = null) {
     }
     exprCache = { chat, len: chat.length, key: cacheKey, idx: found };
     return found < 0 ? null : chat[found].extra.expr_avatar.split('?')[0];
-}
-
-const preloadedUrls = new Set();
-function preloadImage(src, timeoutMs = 3000) {
-    if (!src || preloadedUrls.has(src)) return Promise.resolve();
-    return new Promise((resolve) => {
-        let settled = false;
-        const done = (ok = false) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            if (ok) {
-                if (preloadedUrls.size >= 300) preloadedUrls.clear();
-                preloadedUrls.add(src);
-            }
-            resolve();
-        };
-        const timer = setTimeout(() => done(false), timeoutMs);
-        const img = new Image();
-        const finishOk = () => (typeof img.decode === 'function' ? img.decode().catch(() => {}).finally(() => done(true)) : done(true));
-        img.onload = finishOk;
-        img.onerror = () => done(false);
-        img.src = src;
-        if (img.complete && img.naturalWidth > 0) finishOk();
-    });
 }
 
 let adAppliedStanding = false;
@@ -516,7 +395,7 @@ function updateStandingView(explicitSrc = null) {
         enforceStandingDom();
     };
 
-    if (preloadedUrls.has(src)) {
+    if (isImagePreloaded(src)) {
         standingSwapToken++;
         applySrc();
         return;
@@ -552,584 +431,21 @@ function stampExpressionSprite(rawSrc, targetMsgId, expectedMsg = null, expected
     updateStandingView();
 }
 
-const PROVIDER_MODEL_FIELD = { makersuite: 'google_model' };
-
-function getProviderDefaultModel(source) {
-    if (!oai_settings || !source) return '';
-    const field = PROVIDER_MODEL_FIELD[source] || `${source}_model`;
-    return String(oai_settings[field] || '');
-}
-
-async function callDirectClassifierApi(sysPrompt, userText, { provider, model: modelName } = {}) {
-    const s = getSettings();
-    const source = (provider ?? s.adDirectProvider) || 'makersuite';
-    const model = String(modelName ?? s.adDirectModel ?? '').trim() || getProviderDefaultModel(source) || 'gemini-2.5-flash';
-
-    const requestBody = {
-        chat_completion_source: source,
-        messages: [
-            { role: 'system', content: sysPrompt },
-            { role: 'user', content: userText },
-        ],
-        model,
-        max_tokens: 512,
-        temperature: 0,
-        stream: false,
-    };
-
-    if (oai_settings) {
-        if (source === 'vertexai') {
-            requestBody.vertexai_auth_mode = oai_settings.vertexai_auth_mode;
-            requestBody.vertexai_region = oai_settings.vertexai_region;
-            requestBody.vertexai_express_project_id = oai_settings.vertexai_express_project_id;
-        } else if (source === 'custom') {
-            requestBody.custom_url = oai_settings.custom_url;
-            requestBody.custom_include_body = oai_settings.custom_include_body;
-            requestBody.custom_exclude_body = oai_settings.custom_exclude_body;
-            requestBody.custom_include_headers = oai_settings.custom_include_headers;
-        } else if (source === 'azure_openai') {
-            requestBody.azure_base_url = oai_settings.azure_base_url;
-            requestBody.azure_deployment_name = oai_settings.azure_deployment_name;
-            requestBody.azure_api_version = oai_settings.azure_api_version;
-        }
-        if (oai_settings.reverse_proxy && ['openai', 'claude', 'makersuite', 'mistralai', 'deepseek', 'xai'].includes(source)) {
-            requestBody.reverse_proxy = oai_settings.reverse_proxy;
-            requestBody.proxy_password = oai_settings.proxy_password;
-        }
-    }
-
-    const res = await fetchWithTimeout('/api/backends/chat-completions/generate', {
-        method: 'POST',
-        headers: getContext().getRequestHeaders(),
-        body: JSON.stringify(requestBody),
-    });
-    if (!res.ok) {
-        const errText = await res.text().catch(() => '');
-        throw new Error(`Direct API failed (${res.status}): ${errText}`);
-    }
-    const data = await res.json();
-    const geminiParts = data?.candidates?.[0]?.content?.parts;
-    const geminiText = Array.isArray(geminiParts)
-        ? (geminiParts.filter(p => !p?.thought && typeof p?.text === 'string').map(p => p.text).join('') || geminiParts[0]?.text)
-        : undefined;
-    return (
-        data?.choices?.[0]?.message?.content ??
-        geminiText ??
-        data?.content?.[0]?.text ??
-        data?.text ??
-        ''
-    );
-}
-
-/* ---------- 인라인 감정표현 ---------- */
-
-function parseInlineLabels(mes, availableLabels) {
-    const byLower = new Map(availableLabels.map(l => [l.toLowerCase(), l]));
-    const out = [];
-    for (const mt of String(mes || '').matchAll(INLINE_TAG_RE)) {
-        const lb = byLower.get(mt[1].trim().toLowerCase());
-        if (lb) out.push(lb);
-    }
-    return out;
-}
-
 const baseFolderByAvatar = new Map();
-const inlineLoadTried = new Set();
-
-function scheduleInlineSpriteLoad(ch = null) {
-    const target = ch || getPanelTargetChar();
-    const s = getSettings();
-    if (!target || !s.adInlineEnabled || isCharExprDisabled(target)) return;
-    const key = `${target.avatar}|${s.adFolders[target.avatar] || ''}|${s.adInlineFolders[target.avatar] || ''}`;
-    if (inlineLoadTried.has(key)) return;
-    inlineLoadTried.add(key);
-    loadSpriteSets(target).then(() => renderAllInlineTags()).catch((e) => console.error('[PB&J Butter] inline sprite load failed', e));
-}
 
 function getPanelWrap() {
     return document.getElementById(`pbj-${KEY}-settings`);
 }
 
-function getActiveSpritesSync(ch = null) {
+function getActiveFolderForChar(ch = null) {
     const target = ch || getPanelTargetChar();
-    if (!target) return [];
+    if (!target) return '';
     const wrap = getPanelWrap();
     const samePanel = wrap?._adTargetAvatar === target.avatar;
-    const folder = getSettings().adFolders[target.avatar]
+    return getSettings().adFolders[target.avatar]
         || (samePanel ? wrap?._adActiveFolder : '')
-        || baseFolderByAvatar.get(target.avatar);
-    return (folder && spriteListCache.get(safeFolderName(folder))) || (samePanel ? wrap?._adSprites : null) || [];
-}
-
-function getInlineFolderOverride(ch = null) {
-    const target = ch || getPanelTargetChar();
-    return target ? (getSettings().adInlineFolders[target.avatar] || '') : '';
-}
-
-function getInlineSpritesSync(ch = null) {
-    const target = ch || getPanelTargetChar();
-    if (!target) return [];
-    const own = getInlineFolderOverride(target);
-    if (!own) return getActiveSpritesSync(target);
-    return spriteListCache.get(safeFolderName(own)) || [];
-}
-
-const uniqueLabels = (sprites) => [...new Set((sprites || []).map(sp => sp.label).filter(Boolean))];
-const formatLabels = (labels) => labels.map(l => `"${l}"`).join(', ');
-
-async function loadSpriteSets(ch) {
-    const s = getSettings();
-    const wrap = getPanelWrap();
-    const samePanel = wrap?._adTargetAvatar === ch.avatar;
-    let folder1 = s.adFolders[ch.avatar]
-        || (samePanel ? wrap?._adActiveFolder : '')
-        || baseFolderByAvatar.get(ch.avatar);
-    if (!folder1) folder1 = (await findBaseFolder(ch)).baseFolder;
-    if (folder1) baseFolderByAvatar.set(ch.avatar, folder1);
-    const sprites1 = folder1 ? await fetchFolderSprites(folder1) : [];
-    const own = s.adInlineFolders[ch.avatar] || '';
-    const sprites2 = own ? await fetchFolderSprites(own) : sprites1;
-    return { sprites1, sprites2, own };
-}
-
-function buildInlineLabels(sprites1, sprites2) {
-    const labels1 = uniqueLabels(sprites1);
-    const labels2 = uniqueLabels(sprites2);
-    return { avail2: labels2, labels1, labels2 };
-}
-
-function fillLabelVars(text, labels1, labels2) {
-    const str1 = formatLabels(labels1);
-    const str2 = formatLabels(labels2);
-    return text
-        .replace(/\{\{label1\}\}/gi, () => str1)
-        .replace(/\{\{(?:label2|labels)\}\}/gi, () => str2);
-}
-
-function rollInlineChance(s = getSettings()) {
-    const p = Number(s.adInlineChance);
-    if (!Number.isFinite(p) || p >= 100) return true;
-    if (p <= 0) return false;
-    return Math.random() * 100 < p;
-}
-
-async function refreshInlinePrompt(roll = false) {
-    const ctx = getContext();
-    if (typeof ctx.setExtensionPrompt !== 'function') return;
-    const clear = () => ctx.setExtensionPrompt(INLINE_PROMPT_ID, '', 1, 0, false, 0);
-    const s = getSettings();
-    if (!isEnabled() || !s.adInlineEnabled) return clear();
-    const ch = getActiveSpeakingChar();
-    if (!ch || isCharExprDisabled(ch)) return clear();
-    try {
-        const { sprites1, sprites2 } = await loadSpriteSets(ch);
-        if (s.adInlineSource !== 'ai') return clear();
-        const { labels1, labels2, avail2 } = buildInlineLabels(sprites1, sprites2);
-        if (!avail2.length) return clear();
-        if (roll && !rollInlineChance(s)) return clear();
-        const text = fillLabelVars(getActivePromptText('inline'), labels1, labels2);
-        ctx.setExtensionPrompt(INLINE_PROMPT_ID, text, 1, 0, false, 0);
-    } catch (e) {
-        console.error('[PB&J Butter] inline prompt failed', e);
-        clear();
-    }
-}
-
-function buildInlineLabelMap(sprites) {
-    const byLabel = new Map();
-    for (const sp of sprites) {
-        const key = String(sp.label || '').toLowerCase();
-        let list = byLabel.get(key);
-        if (!list) {
-            list = [];
-            byLabel.set(key, list);
-        }
-        list.push(sp);
-    }
-    return byLabel;
-}
-
-function makeInlineCtx(ch = null) {
-    const target = ch || getPanelTargetChar();
-    const sprites = getInlineSpritesSync(target);
-    return {
-        ch: target,
-        own: getInlineFolderOverride(target),
-        sprites,
-        byLabel: buildInlineLabelMap(sprites),
-        multi: getSettings().adAllowMultiple,
-    };
-}
-
-function resolveInlineSrc(label, m, ic) {
-    const lower = label.toLowerCase();
-    const { own, byLabel, multi } = ic;
-    if (!own && m?.extra?.expr_avatar && String(m.extra.expr_label || '').toLowerCase() === lower) {
-        return toZoomSafePath(m.extra.expr_avatar);
-    }
-    const matched = byLabel.get(lower);
-    if (!matched?.length) return null;
-    let sp = matched[0];
-    if (own && matched.length > 1 && multi) {
-        const seed = `${m?.send_date ?? ''}|${lower}`;
-        let h = 0;
-        for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) >>> 0;
-        sp = matched[h % matched.length];
-    }
-    return toZoomSafePath(sp.path);
-}
-
-function appendApiLabelImage(textEl, m, ic) {
-    const label = m.extra?.inline_label;
-    if (!label) return;
-    const existing = textEl.querySelector('img.ad-inline-img[data-ad-api]');
-    if (existing) {
-        if (existing.dataset.adLabel !== label) {
-            existing.dataset.adLabel = label;
-            existing.alt = label;
-            const src = resolveInlineSrc(label, m, ic);
-            if (src && existing.getAttribute('src') !== src) existing.setAttribute('src', src);
-        }
-        return;
-    }
-    const src = resolveInlineSrc(label, m, ic);
-    if (!src) {
-        if (!ic.sprites.length) scheduleInlineSpriteLoad(ic.ch);
-        return;
-    }
-    const img = document.createElement('img');
-    img.className = 'ad-inline-img';
-    img.dataset.adLabel = label;
-    img.dataset.adApi = '1';
-    img.alt = label;
-    img.loading = 'lazy';
-    img.setAttribute('src', src);
-    textEl.append(img);
-}
-
-function renderInlineTagsInMes(mesEl, icCache = null) {
-    const s = getSettings();
-    const textEl = mesEl?.querySelector?.('.mes_text');
-    if (!textEl) return;
-    const idAttr = mesEl.getAttribute('mesid');
-    const m = idAttr !== null ? getContext().chat?.[Number(idAttr)] : null;
-    const ch = resolveMessageChar(m);
-    const active = isEnabled() && s.adInlineEnabled && Boolean(ch) && !isCharExprDisabled(ch);
-
-    let ic = null;
-    const getIc = () => {
-        if (ic) return ic;
-        if (icCache && ch) {
-            const key = ch.avatar || ch.name || '';
-            ic = icCache.get(key);
-            if (!ic) {
-                ic = makeInlineCtx(ch);
-                icCache.set(key, ic);
-            }
-            return ic;
-        }
-        return (ic = makeInlineCtx(ch));
-    };
-
-    for (const img of textEl.querySelectorAll('img.ad-inline-img')) {
-        const src = active ? resolveInlineSrc(img.dataset.adLabel || '', m, getIc()) : null;
-        if (src) { if (img.getAttribute('src') !== src) img.setAttribute('src', src); }
-        else if (active && !getIc().sprites.length) scheduleInlineSpriteLoad(ch);
-        else img.remove();
-    }
-    if (!active || !m || m.is_user) return;
-    appendApiLabelImage(textEl, m, getIc());
-    if (!/\[expr:/i.test(textEl.textContent)) return;
-
-    const walker = document.createTreeWalker(textEl, NodeFilter.SHOW_TEXT, {
-        acceptNode: (n) => (n.parentElement?.closest('pre, code') || !/\[expr:/i.test(n.nodeValue))
-            ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
-    });
-    const nodes = [];
-    while (walker.nextNode()) nodes.push(walker.currentNode);
-    for (const node of nodes) {
-        const frag = document.createDocumentFragment();
-        const str = node.nodeValue;
-        let last = 0;
-        for (const mt of str.matchAll(INLINE_TAG_RE)) {
-            frag.append(document.createTextNode(str.slice(last, mt.index)));
-            last = mt.index + mt[0].length;
-            const label = mt[1].trim();
-            const src = resolveInlineSrc(label, m, getIc());
-            if (src || !getIc().sprites.length) {
-                const img = document.createElement('img');
-                img.className = 'ad-inline-img';
-                img.dataset.adLabel = label;
-                img.alt = label;
-                img.loading = 'lazy';
-                if (src) img.setAttribute('src', src);
-                else scheduleInlineSpriteLoad(ch);
-                frag.append(img);
-            }
-        }
-        frag.append(document.createTextNode(str.slice(last)));
-        node.replaceWith(frag);
-    }
-}
-
-function renderInlineTagsById(msgId) {
-    if (!isEnabled() || !getSettings().adInlineEnabled) return;
-    const el = document.querySelector(`#chat .mes[mesid="${msgId}"]`);
-    if (el) renderInlineTagsInMes(el);
-}
-
-function renderAllInlineTags() {
-    const icCache = new Map();
-    document.querySelectorAll('#chat .mes').forEach((el) => renderInlineTagsInMes(el, icCache));
-}
-
-function stripInlineTags(text) {
-    const src = String(text ?? '');
-    if (!/\[expr:/i.test(src)) return src;
-    return src.replace(INLINE_TAG_RE, '').replace(/\n{3,}/g, '\n\n').trimEnd();
-}
-
-async function removeAllInlineImages() {
-    const ctx = getContext();
-    const chat = ctx.chat;
-    if (!Array.isArray(chat) || !chat.length) {
-        toastr?.info?.('No chat is open.');
-        return;
-    }
-    const hasInline = (m) => /\[expr:/i.test(String(m?.mes ?? ''))
-        || Boolean(m?.extra?.inline_label)
-        || (Array.isArray(m?.swipes) && m.swipes.some((x) => /\[expr:/i.test(String(x ?? ''))))
-        || (Array.isArray(m?.swipe_info) && m.swipe_info.some((x) => x?.extra?.inline_label));
-    const ids = [];
-    for (let i = 0; i < chat.length; i++) if (hasInline(chat[i])) ids.push(i);
-    if (!ids.length) {
-        toastr?.info?.('No inline images in this chat.');
-        return;
-    }
-    if (!confirm(`Remove inline images from ${ids.length} message(s) in this chat? This cannot be undone.`)) return;
-
-    for (const i of ids) {
-        const m = chat[i];
-        m.mes = stripInlineTags(m.mes);
-        if (Array.isArray(m.swipes)) m.swipes = m.swipes.map(stripInlineTags);
-        if (m.extra) delete m.extra.inline_label;
-        if (Array.isArray(m.swipe_info)) for (const si of m.swipe_info) if (si?.extra) delete si.extra.inline_label;
-    }
-
-    await new Promise((resolve) => requestAnimationFrame(() => {
-        for (const i of ids) {
-            try {
-                if (typeof ctx.updateMessageBlock === 'function') ctx.updateMessageBlock(i, chat[i]);
-            } catch (e) { console.error('[PB&J Butter] inline clear redraw failed', e); }
-        }
-        document.querySelectorAll('#chat .mes_text img.ad-inline-img').forEach((img) => img.remove());
-        resolve();
-    }));
-
-    try { await ctx.saveChat?.(); } catch (e) { console.error('[PB&J Butter] inline clear save failed', e); }
-    toastr?.success?.(`Removed inline images from ${ids.length} message(s).`);
-}
-
-const plainMessageText = (m) => String(m.mes || '').replace(INLINE_TAG_RE, '').replace(/[*"]/g, '').trim();
-
-function splitMessageParagraphs(text) {
-    const raw = String(text || '').trim();
-    if (!raw) return { paras: [], sep: '\n\n' };
-    const normalized = raw.replace(/<\/(?:p|div)>/gi, '\n\n').replace(/<(?:p|div)[^>]*>/gi, '').replace(/<br\s*\/?>/gi, '\n');
-
-    const doubleBreak = normalized.split(/\n\s*\n/).map(p => p.trim()).filter(Boolean);
-    if (doubleBreak.length > 1) return { paras: doubleBreak, sep: '\n\n' };
-
-    const singleBreak = normalized.split(/\n+/).map(p => p.trim()).filter(Boolean);
-    if (singleBreak.length >= 2) return { paras: singleBreak, sep: '\n' };
-    return { paras: [raw], sep: '\n\n' };
-}
-
-function buildMessageSections(paras) {
-    const n = paras.length;
-    if (!n) return [];
-    const numSections = n <= 1 ? 1 : (n <= 4 ? 2 : (n <= 8 ? 3 : 4));
-    if (numSections === 1) {
-        return [{ num: 1, startIdx: 0, endIdx: n - 1, text: paras.join('\n\n') }];
-    }
-    const sections = [];
-    let start = 0;
-    for (let s = 0; s < numSections; s++) {
-        const remainingSections = numSections - s;
-        if (remainingSections === 1) {
-            sections.push({ num: s + 1, startIdx: start, endIdx: n - 1, text: paras.slice(start).join('\n\n') });
-            break;
-        }
-        const remainingLen = paras.slice(start).reduce((sum, p) => sum + p.length, 0);
-        const target = remainingLen / remainingSections;
-        const maxEnd = n - remainingSections;
-        let end = start;
-        let acc = paras[start].length;
-        while (end < maxEnd && acc < target) {
-            const nextAcc = acc + paras[end + 1].length;
-            if (Math.abs(nextAcc - target) <= Math.abs(acc - target)) {
-                end++;
-                acc = nextAcc;
-            } else {
-                break;
-            }
-        }
-        sections.push({ num: s + 1, startIdx: start, endIdx: end, text: paras.slice(start, end + 1).join('\n\n') });
-        start = end + 1;
-    }
-    return sections;
-}
-
-function formatSectionsForPrompt(sections) {
-    if (!sections.length) return '';
-    return sections.map(sec => `[Part ${sec.num}]\n${sec.text}`).join('\n\n');
-}
-
-function parseSectionSlotResponse(resp, labels2, sections) {
-    const raw = String(resp || '').trim();
-    if (!raw || /^none$/i.test(raw)) return [];
-    const totalParas = sections.length ? sections[sections.length - 1].endIdx + 1 : 1;
-    const sortedLabels = [...labels2].sort((a, b) => b.length - a.length);
-    const bySec = new Map();
-
-    for (const line of raw.split(/\r?\n/)) {
-        const cleaned = line.trim().replace(/^[-*•]+\s*/, '');
-        if (!cleaned) continue;
-        const re = /(?:part\s*|section\s*|paragraph\s*)?\[?(\d+)\]?[\s.:\-=]+([^\n\r,;]+?)(?=\s*(?:[,;]|\[\d+\]|$))/gi;
-        let match;
-        while ((match = re.exec(cleaned)) !== null) {
-            const secNum = parseInt(match[1], 10);
-            const tail = match[2].trim().toLowerCase();
-            if (bySec.has(secNum)) continue;
-            if (/^\[?none\]?$/i.test(tail)) {
-                bySec.set(secNum, null);
-                continue;
-            }
-            const found = sortedLabels.find(lb => tail === lb.toLowerCase()) || sortedLabels.find(lb => tail.includes(lb.toLowerCase()));
-            if (found) bySec.set(secNum, found);
-        }
-    }
-
-    const results = [];
-    let prevLabelLower = '';
-    const orderedSecs = [...bySec.keys()].sort((a, b) => a - b);
-    for (const secNum of orderedSecs) {
-        const label = bySec.get(secNum);
-        if (!label) continue;
-        const lower = label.toLowerCase();
-        if (lower === prevLabelLower) continue;
-        prevLabelLower = lower;
-        const sec = sections.find(s => s.num === secNum) || sections[Math.min(sections.length - 1, Math.max(0, secNum - 1))];
-        const p = sec ? sec.endIdx + 1 : totalParas;
-        results.push({ p, label });
-    }
-
-    if (!results.length && !bySec.size) {
-        const lowerResp = raw.toLowerCase();
-        const found = sortedLabels.find(lb => lowerResp.includes(lb.toLowerCase()));
-        if (found) results.push({ p: totalParas, label: found });
-    }
-
-    return results;
-}
-
-function insertInlineTagsIntoParagraphs(text, placements) {
-    if (!placements || !placements.length) return text;
-    const raw = String(text || '');
-    if (/\[expr:/i.test(raw)) return raw;
-
-    const { paras, sep } = splitMessageParagraphs(raw);
-    if (!paras.length) return raw;
-
-    const tagMap = new Map();
-    for (const item of placements) {
-        if (!item || !item.label) continue;
-        const pIdx = Math.max(0, Math.min(paras.length - 1, (item.p || paras.length) - 1));
-        if (!tagMap.has(pIdx)) tagMap.set(pIdx, []);
-        tagMap.get(pIdx).push(`[expr:${item.label}]`);
-    }
-
-    const resultParas = paras.map((p, idx) => {
-        const tags = tagMap.get(idx);
-        if (!tags || !tags.length) return p;
-        return `${p.trimEnd()}\n${tags.join('\n')}`;
-    });
-
-    return resultParas.join(sep);
-}
-
-const inlineApiPending = new WeakSet();
-async function classifyInlineViaApi(msgId, deferApply = false) {
-    const s = getSettings();
-    if (!isEnabled() || !s.adInlineEnabled || s.adInlineSource === 'ai') return;
-    const ctx = getContext();
-    const targetChat = ctx.chat;
-    const m = targetChat?.[msgId];
-    const ch = resolveMessageChar(m);
-    if (!ch || isCharExprDisabled(ch) || !m?.mes || inlineApiPending.has(m)) return;
-    if (s.adInlineSource === 'main' && typeof ctx.generateRaw !== 'function') return;
-
-    inlineApiPending.add(m);
-    try {
-        const { sprites1, sprites2 } = await loadSpriteSets(ch);
-        const { labels1, labels2, avail2 } = buildInlineLabels(sprites1, sprites2);
-        if (!avail2.length) return;
-
-        const text = plainMessageText(m);
-        if (!text) return;
-        const { paras } = splitMessageParagraphs(text);
-        const sections = buildMessageSections(paras);
-        const promptInput = formatSectionsForPrompt(sections);
-        if (!promptInput) return;
-
-        const sysPrompt = fillLabelVars(getActivePromptText('inlineLlm'), labels1, labels2);
-        const raw = s.adInlineSource === 'direct'
-            ? await callDirectClassifierApi(sysPrompt, promptInput, { provider: s.adInlineDirectProvider, model: s.adInlineDirectModel })
-            : await withTimeout(ctx.generateRaw({ prompt: promptInput, systemPrompt: sysPrompt }), GENERATE_RAW_TIMEOUT_MS, 'generateRaw(inline)');
-        const resp = String(raw || '').trim();
-
-        if (getContext().chat !== targetChat || targetChat[msgId] !== m) return;
-
-        const placements = parseSectionSlotResponse(resp, labels2, sections);
-        if (s.adInlineDropLast && s.adInlineLlmActive === 0 && placements.length >= 2 && placements[placements.length - 1].p >= paras.length) {
-            placements.pop();
-        }
-        console.log('[PB&J Butter] inline classify:', { msgId, char: ch.name, source: s.adInlineSource, parasCount: paras.length, sectionsCount: sections.length, resp, placements });
-        if (!placements.length) return;
-
-        const ic = makeInlineCtx(ch);
-        await Promise.all(placements.map(pl => {
-            const src = resolveInlineSrc(pl.label, m, ic);
-            return src ? preloadImage(src) : Promise.resolve();
-        }));
-        if (getContext().chat !== targetChat || targetChat[msgId] !== m) return;
-
-        const apply = () => {
-            if (getContext().chat !== targetChat || targetChat[msgId] !== m) return;
-            const newMes = insertInlineTagsIntoParagraphs(m.mes, placements);
-            if (newMes !== m.mes) {
-                m.mes = newMes;
-                if (Array.isArray(m.swipes) && m.swipe_id !== undefined && m.swipes[m.swipe_id] !== undefined) {
-                    m.swipes[m.swipe_id] = newMes;
-                }
-                saveChatSoon();
-                try {
-                    if (typeof ctx.updateMessageBlock === 'function') {
-                        ctx.updateMessageBlock(msgId, m);
-                    }
-                } catch (e) {
-                    console.error('[PB&J Butter] updateMessageBlock failed', e);
-                }
-            }
-            renderInlineTagsById(msgId);
-        };
-        if (deferApply) return apply;
-        apply();
-    } catch (err) {
-        console.error('[PB&J Butter] inline classify failed', err);
-    } finally {
-        inlineApiPending.delete(m);
-    }
+        || baseFolderByAvatar.get(target.avatar)
+        || '';
 }
 
 const adClassifyPending = new WeakSet();
@@ -1144,13 +460,9 @@ async function classifyAndStampIndependent(msgId, deferApply = false) {
 
     adClassifyPending.add(m);
     try {
-        let activeFolder = s.adFolders[ch.avatar];
+        let activeFolder = getActiveFolderForChar(ch);
         if (!activeFolder) {
-            const wrap = getPanelWrap();
-            const samePanel = wrap?._adTargetAvatar === ch.avatar;
-            activeFolder = (samePanel ? wrap?._adActiveFolder : '')
-                || baseFolderByAvatar.get(ch.avatar)
-                || (await findBaseFolder(ch)).baseFolder;
+            activeFolder = (await findBaseFolder(ch)).baseFolder;
             if (activeFolder) baseFolderByAvatar.set(ch.avatar, activeFolder);
         }
         if (!activeFolder) return;
@@ -1161,21 +473,19 @@ async function classifyAndStampIndependent(msgId, deferApply = false) {
         let text = plainMessageText(m);
         const availableLabels = uniqueLabels(sprites);
 
-        const inlineFound = (s.adInlineEnabled && s.adInlineSource === 'ai' && !getInlineFolderOverride(ch))
-            ? parseInlineLabels(m.mes, availableLabels)
-            : [];
+        const inlineTagLabel = getJellyInlineTagLabel(m.mes, availableLabels, ch);
 
-        if (!inlineFound.length && s.adTranslate && typeof globalThis.translate === 'function') {
+        if (!inlineTagLabel && s.adTranslate && typeof globalThis.translate === 'function') {
             try { text = await globalThis.translate(text, 'en'); } catch { /* ignore */ }
         }
-        if (!inlineFound.length && s.adApi === '0' && text.length > 500) {
+        if (!inlineTagLabel && s.adApi === '0' && text.length > 500) {
             text = text.slice(0, 250) + ' ' + text.slice(-250);
         }
 
         let label = '';
 
-        if (inlineFound.length) {
-            label = inlineFound[inlineFound.length - 1];
+        if (inlineTagLabel) {
+            label = inlineTagLabel;
             m.extra = m.extra || {};
             if (m.extra.expr_label !== label) { m.extra.expr_label = label; saveChatSoon(); }
         } else if (s.adApi === '0') {
@@ -1192,7 +502,7 @@ async function classifyAndStampIndependent(msgId, deferApply = false) {
             const labelsStr = formatLabels(availableLabels);
             const sysPrompt = getActiveLlmPrompt().replace(/\{\{(?:label1|labels)\}\}/gi, () => labelsStr);
             const rawResp = s.adApi === 'direct'
-                ? String(await callDirectClassifierApi(sysPrompt, text) || '').toLowerCase()
+                ? String(await callDirectClassifierApi(sysPrompt, text, { provider: s.adDirectProvider, model: s.adDirectModel }) || '').toLowerCase()
                 : String(await withTimeout(ctx.generateRaw({ prompt: text, systemPrompt: sysPrompt }), GENERATE_RAW_TIMEOUT_MS, 'generateRaw(classify)') || '').toLowerCase();
             const sorted = [...availableLabels].sort((a, b) => b.length - a.length);
             label = sorted.find(lb => rawResp.includes(lb.toLowerCase())) || '';
@@ -1238,7 +548,7 @@ async function classifyAndStampIndependent(msgId, deferApply = false) {
         const apply = () => {
             if (getContext().chat !== targetChat || targetChat[msgId] !== m) return;
             stampExpressionSprite(chosen.path, msgId, m, targetChat, ch);
-            renderInlineTagsById(msgId);
+            notifyJellyRenderById(msgId);
         };
         if (deferApply) return apply;
         apply();
@@ -1252,8 +562,6 @@ async function classifyAndStampIndependent(msgId, deferApply = false) {
 /* ---------- 설정 패널 헬퍼 ---------- */
 
 let ceRefreshToken = 0;
-let allSpriteFoldersCache = null;
-let discoverInFlight = null;
 
 function isSettingsPanelOpen() {
     const wrap = getPanelWrap();
@@ -1264,67 +572,6 @@ function setDisabled(box, off) {
     if (!box) return;
     box.classList.toggle('pbj-disabled', off);
     for (const f of box.querySelectorAll('input, textarea, select, button')) f.disabled = off;
-}
-
-async function discoverAllSpriteFolders(force = false) {
-    if (force) {
-        spriteListCache.clear();
-        allSpriteFoldersCache = null;
-    }
-    if (allSpriteFoldersCache && allSpriteFoldersCache.length > 0 && !force) return allSpriteFoldersCache;
-    if (discoverInFlight && !force) return discoverInFlight;
-
-    const ctx = getContext();
-    const chars = Array.isArray(ctx.characters) ? ctx.characters : [];
-    if (!chars.length) return [];
-
-    discoverInFlight = (async () => {
-        const candidates = new Set();
-
-        for (const ch of chars) {
-            if (!ch) continue;
-            if (ch.name) candidates.add(ch.name.trim());
-            if (ch.avatar) candidates.add(stripExtension(ch.avatar));
-        }
-        for (const ov of (ctx.extensionSettings?.expressionOverrides || [])) {
-            if (ov?.path) {
-                candidates.add(ov.path);
-                if (ov.path.includes('/')) candidates.add(ov.path.split('/')[0]);
-            }
-        }
-        const settings = getSettings();
-        for (const f of Object.values(settings.adFolders || {})) {
-            if (f) {
-                candidates.add(f);
-                if (f.includes('/')) candidates.add(f.split('/')[0]);
-            }
-        }
-        for (const sub of (settings.savedSubfolders || [])) {
-            if (sub) candidates.add(sub);
-        }
-
-        const results = await runWithConcurrency(
-            [...candidates].map(safeFolderName).filter(Boolean),
-            async (folder) => {
-                const list = await fetchFolderSprites(folder);
-                return { folder, count: list.length };
-            },
-        );
-
-        allSpriteFoldersCache = results
-            .filter(r => r.count > 0)
-            .sort((a, b) => a.folder.localeCompare(b.folder));
-        return allSpriteFoldersCache;
-    })().finally(() => {
-        discoverInFlight = null;
-    });
-
-    return discoverInFlight;
-}
-
-function fillSelect(el, options, selected) {
-    el.replaceChildren(...options.map(([value, label]) => new Option(label, value)));
-    if (selected !== undefined) el.value = selected;
 }
 
 function renderFolderDropdown(wrap) {
@@ -1370,6 +617,7 @@ function applyCeFolderOverride(folderPath, openPreview = false) {
         saveSettings();
     }
     refreshCeFolderAndFallback();
+    notifyJellyFoldersUpdated();
 }
 
 function renderCePreviewGrid(wrap, sprites, activeFolder = '') {
@@ -1413,29 +661,6 @@ function renderCePreviewGrid(wrap, sprites, activeFolder = '') {
         cell.addEventListener('click', () => openSpriteActionModal(activeFolder, s));
         grid.append(cell);
     }
-}
-
-function upsertFolderCacheEntry(folderName, count) {
-    const safe = safeFolderName(folderName);
-    if (!safe || !Array.isArray(allSpriteFoldersCache)) return;
-    const idx = allSpriteFoldersCache.findIndex(f => f.folder === safe);
-    if (count > 0) {
-        if (idx >= 0) allSpriteFoldersCache[idx].count = count;
-        else {
-            allSpriteFoldersCache.push({ folder: safe, count });
-            allSpriteFoldersCache.sort((a, b) => a.folder.localeCompare(b.folder));
-        }
-    } else if (idx >= 0) {
-        allSpriteFoldersCache.splice(idx, 1);
-    }
-}
-
-async function invalidateFolderCache(folderName) {
-    const safe = safeFolderName(folderName);
-    if (!safe) return;
-    spriteListCache.delete(safe);
-    const updated = await fetchFolderSprites(safe, true);
-    upsertFolderCacheEntry(safe, updated.length);
 }
 
 async function deleteSpriteFile(folderName, sprite) {
@@ -1618,34 +843,16 @@ function openSpriteActionModal(folderName, sprite) {
     input.select();
 }
 
-function fillInlineFolderSelect(wrap, folderOptions, selected, count) {
-    const el = wrap.querySelector('#ad_inline_folder');
-    const statusEl = wrap.querySelector('#ad_inline_folder_status');
-    if (!el) return;
-    const opts = [['', 'Same as Image Folder above'], ...folderOptions];
-    if (selected && !opts.some(([v]) => v === selected)) opts.push([selected, `📁 ${selected}`]);
-    fillSelect(el, opts, selected);
-    if (statusEl) {
-        statusEl.textContent = selected
-            ? `Inline folder: ${selected} (${count})`
-            : `Using the Image Folder above (${count})`;
-    }
-}
-
 function renderGroupMemberPicker(wrap) {
     const box = wrap.querySelector('#ad_group_member_wrap');
     const listEl = wrap.querySelector('#ad_group_member_list');
     const toggleEl = wrap.querySelector('#ad_group_char_enable');
     const toggleTitleEl = wrap.querySelector('#ad_group_char_enable_title');
-    const inlineBadgeEl = wrap.querySelector('#ad_inline_member_badge');
     if (!box || !listEl) return;
 
     const groupMode = isGroupChat();
     box.hidden = !groupMode;
-    if (!groupMode) {
-        if (inlineBadgeEl) { inlineBadgeEl.hidden = true; inlineBadgeEl.textContent = ''; }
-        return;
-    }
+    if (!groupMode) return;
 
     const members = getGroupMembers();
     const target = getPanelTargetChar();
@@ -1659,7 +866,6 @@ function renderGroupMemberPicker(wrap) {
         listEl.append(empty);
         if (toggleEl) toggleEl.disabled = true;
         if (toggleTitleEl) toggleTitleEl.textContent = 'Enable expressions for this character';
-        if (inlineBadgeEl) { inlineBadgeEl.hidden = true; inlineBadgeEl.textContent = ''; }
         return;
     }
 
@@ -1705,15 +911,6 @@ function renderGroupMemberPicker(wrap) {
             ? `Enable expressions for ${target.name}`
             : 'Enable expressions for this character';
     }
-    if (inlineBadgeEl) {
-        if (target) {
-            inlineBadgeEl.textContent = target.name;
-            inlineBadgeEl.hidden = false;
-        } else {
-            inlineBadgeEl.hidden = true;
-            inlineBadgeEl.textContent = '';
-        }
-    }
 }
 
 async function refreshCeFolderAndFallback(forceScan = false) {
@@ -1730,7 +927,6 @@ async function refreshCeFolderAndFallback(forceScan = false) {
     const upBtn = wrap.querySelector('#ad_ce_folder_up');
     const inputEl = wrap.querySelector('#ad_ce_folder_input');
     const fallbackEl = wrap.querySelector('#ad_ce_fallback');
-    const inlineFolderEl = wrap.querySelector('#ad_inline_folder');
     const curFallbackVal = getCharFallback(ch);
 
     if (!ch) {
@@ -1745,7 +941,6 @@ async function refreshCeFolderAndFallback(forceScan = false) {
         wrap._adTargetAvatar = null;
         renderFolderDropdown(wrap);
         renderCePreviewGrid(wrap, [], '');
-        if (inlineFolderEl) fillSelect(inlineFolderEl, [['', isGroupChat() ? 'No group members found' : 'Please open a chat first']], '');
         const opts = [['#none', '[ None ]']];
         if (curFallbackVal && curFallbackVal !== '#none' && curFallbackVal !== '#emoji') {
             opts.push([curFallbackVal, curFallbackVal]);
@@ -1756,7 +951,7 @@ async function refreshCeFolderAndFallback(forceScan = false) {
 
     const [{ baseFolder, groups }, allFolders] = await Promise.all([
         fetchAllSpriteGroups(ch),
-        (forceScan || isSettingsPanelOpen()) ? discoverAllSpriteFolders(forceScan) : (allSpriteFoldersCache || []),
+        (forceScan || isSettingsPanelOpen()) ? discoverAllSpriteFolders(forceScan) : getCachedSpriteFolders(),
     ]);
     if (token !== ceRefreshToken) return;
 
@@ -1799,11 +994,6 @@ async function refreshCeFolderAndFallback(forceScan = false) {
     wrap._adSprites = activeSprites;
     renderCePreviewGrid(wrap, activeSprites, activeFolder);
 
-    const inlineOwn = s.adInlineFolders[ch.avatar] || '';
-    const inlineSprites = inlineOwn ? await fetchFolderSprites(inlineOwn) : activeSprites;
-    if (token !== ceRefreshToken) return;
-    fillInlineFolderSelect(wrap, folderOptions, inlineOwn, inlineSprites.length);
-
     const labels = uniqueLabels(activeSprites).sort((a, b) => a.localeCompare(b));
     const opts = [['#none', '[ None ]'], ...labels.map(lb => [lb, lb])];
     if (curFallbackVal && curFallbackVal !== '#none' && curFallbackVal !== '#emoji' && !labels.includes(curFallbackVal)) {
@@ -1833,16 +1023,6 @@ function syncApiVisibility(wrap) {
     if (directSub) directSub.hidden = api !== 'direct';
     const promptEditor = wrap.querySelector('#ad_llm_prompt_editor');
     if (promptEditor) promptEditor.hidden = !(api === '2' || api === 'direct');
-}
-
-function syncInlineSourceVisibility(wrap) {
-    const source = getSettings().adInlineSource;
-    const directSub = wrap.querySelector('#ad_inline_direct_sub');
-    if (directSub) directSub.hidden = source !== 'direct';
-    const llmEditor = wrap.querySelector('#ad_inline_llm_editor');
-    if (llmEditor) llmEditor.hidden = source === 'ai';
-    const aiEditor = wrap.querySelector('#ad_inline_prompt_editor');
-    if (aiEditor) aiEditor.hidden = source !== 'ai';
 }
 
 function populateDirectProviders(wrap, selectId = 'ad_direct_provider', savedKey = 'adDirectProvider') {
@@ -1876,7 +1056,6 @@ function promptSwitch(wrap, kind, n) {
     promptLoadToTextarea(wrap, kind);
     saveSettings();
     renderPromptTabs(wrap, kind);
-    if (kind === 'inline') refreshInlinePrompt();
 }
 
 function promptAdd(wrap, kind) {
@@ -1888,21 +1067,18 @@ function promptAdd(wrap, kind) {
     promptLoadToTextarea(wrap, kind);
     saveSettings();
     renderPromptTabs(wrap, kind, true);
-    if (kind === 'inline') refreshInlinePrompt();
 }
 
 function promptDelete(wrap, kind) {
     const set = PROMPT_SETS[kind];
     const s = getSettings();
     if (s[set.list].length <= 1) return;
-    if (isBuiltinPromptIndex(kind, s[set.active])) return;
     if (!confirm(`"${promptName(kind, s[set.active])}" 을(를) 삭제할까요?`)) return;
     s[set.list].splice(s[set.active], 1);
     s[set.active] = Math.max(0, s[set.active] - 1);
     promptLoadToTextarea(wrap, kind);
     saveSettings();
     renderPromptTabs(wrap, kind);
-    if (kind === 'inline') refreshInlinePrompt();
 }
 
 function renderPromptTabs(wrap, kind, scrollToEnd = false) {
@@ -1936,7 +1112,6 @@ function renderPromptTabs(wrap, kind, scrollToEnd = false) {
 
     const $info = $('<span class="alterdesc-info"></span>');
     $info.append($('<span class="alterdesc-name"></span>').text(promptName(kind, s[set.active])));
-    const locked = isBuiltinPromptIndex(kind, s[set.active]);
     const $pen = $('<i class="fa-solid fa-pencil alterdesc-edit" title="이름 변경"></i>');
     $pen.on('click', (e) => {
         e.preventDefault();
@@ -1963,29 +1138,16 @@ function renderPromptTabs(wrap, kind, scrollToEnd = false) {
         $info.empty().append($inp);
         $inp.trigger('focus').trigger('select');
     });
-    if (!locked) $info.append($pen);
+    $info.append($pen);
     $row.append($info);
 
-    if (list.length > 1 && !locked) {
+    if (list.length > 1) {
         const $del = $('<div class="alterdesc-dot alterdesc-del" title="이 프롬프트 삭제"><i class="fa-solid fa-trash-can"></i></div>');
         $del.on('click', (e) => { e.preventDefault(); e.stopPropagation(); promptDelete(wrap, kind); });
         $row.append($del);
     }
 
     $(host).append($row);
-
-    if (kind === 'inlineLlm') {
-        const show = s[set.active] === 0;
-        const row = wrap.querySelector('#ad_inline_droplast_row');
-        const desc = wrap.querySelector('#ad_inline_droplast_desc');
-        const btn = wrap.querySelector('#ad_inline_droplast_info_btn');
-        if (row) row.hidden = !show;
-        if (desc && !show) {
-            desc.hidden = true;
-            btn?.setAttribute('aria-expanded', 'false');
-            btn?.classList.remove('pbj-active');
-        }
-    }
 
     requestAnimationFrame(() => restoreTabScroll(host.querySelector('.alterdesc-scroller'), prevScroll, scrollToEnd));
 }
@@ -2007,28 +1169,6 @@ function syncCeControls() {
     }
     renderPromptTabs(wrap, 'llm');
 
-    wrap.querySelector('#ad_inline_enable').checked = Boolean(s.adInlineEnabled);
-    const inlineEl = wrap.querySelector('#ad_inline_prompt');
-    if (inlineEl && document.activeElement !== inlineEl) inlineEl.value = s.adInlinePrompts[s.adInlineActive]?.text ?? '';
-    renderPromptTabs(wrap, 'inline');
-
-    wrap.querySelector('#ad_inline_source').value = s.adInlineSource;
-    const chanceEl = wrap.querySelector('#ad_inline_chance');
-    if (chanceEl && document.activeElement !== chanceEl) chanceEl.value = String(s.adInlineChance);
-    for (const [id, key] of [['ad_inline_w_phone', 'adInlineWidthPhone'], ['ad_inline_w_tablet', 'adInlineWidthTablet'], ['ad_inline_w_pc', 'adInlineWidthPc']]) {
-        const el = wrap.querySelector('#' + id);
-        if (el && document.activeElement !== el) el.value = String(s[key]);
-    }
-    syncInlineSourceVisibility(wrap);
-    populateDirectProviders(wrap, 'ad_inline_provider', 'adInlineDirectProvider');
-    const inlineModelEl = wrap.querySelector('#ad_inline_model');
-    if (inlineModelEl && document.activeElement !== inlineModelEl) inlineModelEl.value = s.adInlineDirectModel || '';
-    const inlineLlmEl = wrap.querySelector('#ad_inline_llm_prompt');
-    if (inlineLlmEl && document.activeElement !== inlineLlmEl) inlineLlmEl.value = s.adInlineLlmPrompts[s.adInlineLlmActive]?.text ?? '';
-    renderPromptTabs(wrap, 'inlineLlm');
-    const dropLastEl = wrap.querySelector('#ad_inline_droplast');
-    if (dropLastEl) dropLastEl.checked = Boolean(s.adInlineDropLast);
-
     const fbEl = wrap.querySelector('#ad_ce_fallback');
     const curFallback = getCharFallback(getPanelTargetChar());
     if ([...fbEl.options].some(o => o.value === curFallback)) fbEl.value = curFallback;
@@ -2041,14 +1181,6 @@ function syncCeControls() {
 }
 
 /* ---------- 설정 패널 UI (#pbj-panel-butter) ---------- */
-
-const DIRECT_PROVIDER_OPTIONS = `
-    <option value="makersuite">Google AI Studio (MakerSuite)</option>
-    <option value="vertexai">Google Vertex AI</option>
-    <option value="openai">OpenAI</option>
-    <option value="claude">Claude</option>
-    <option value="openrouter">OpenRouter</option>
-    <option value="deepseek">DeepSeek</option>`;
 
 const BOXES_HTML = `
   <!-- 박스 1: 감정·장면 자동 이미지 -->
@@ -2116,7 +1248,7 @@ const BOXES_HTML = `
         <div class="pbj-field-head">
           <span class="pbj-field-name"><i class="fa-solid fa-users" style="margin-right:4px;"></i>Group Member</span>
         </div>
-        <small class="pbj-desc">Select a member to choose their expression folder, inline folder, and fallback.</small>
+        <small class="pbj-desc">Select a member to choose their expression folder and fallback.</small>
         <div class="pbj-bt-member-list" id="ad_group_member_list"></div>
         <div class="pbj-opt pbj-opt-row pbj-bt-member-toggle">
           <label class="pbj-opt-main" for="ad_group_char_enable">
@@ -2236,162 +1368,7 @@ const BOXES_HTML = `
     <small class="pbj-desc pbj-hint">Click to expand: avatar &amp; standing expressions, image folder, classifier API, fallback.</small>
   </fieldset>
 
-  <!-- 박스 2: 인라인 감정표현 -->
-  <fieldset class="pbj-box pbj-collapsible">
-    <legend class="pbj-toggle" tabindex="0" role="button" aria-expanded="true">
-      <i class="fa-solid fa-comment-dots"></i>Inline Expression<i class="fa-solid fa-chevron-right pbj-chevron"></i>
-    </legend>
-
-    <div class="pbj-item">
-      <div class="pbj-opt pbj-opt-row">
-        <label class="pbj-opt-main" for="ad_inline_enable">
-          <span class="pbj-opt-title">Inline expression images</span>
-        </label>
-        <span class="pbj-head-btns">
-          <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_enable_info_btn"
-                  title="Show details" aria-label="Show details" aria-expanded="false">
-            <i class="fa-solid fa-circle-info"></i>
-          </button>
-          <label class="pbj-switch" for="ad_inline_enable">
-            <input type="checkbox" id="ad_inline_enable"><span class="pbj-slider"></span>
-          </label>
-        </span>
-      </div>
-      <small class="pbj-desc" id="ad_inline_enable_info" hidden>Shows an image from the folder below inside the message. Choose who picks the expression: the main AI (it writes a tag like [expr:joy] in its reply, no extra request) or a separate request to an API (one extra request per reply; the image is added at the end of the message).</small>
-
-      <div class="pbj-modes" id="ad_inline_sub" style="padding-left:0;">
-        <div class="pbj-field">
-          <div class="pbj-field-head">
-            <label class="pbj-field-name" for="ad_inline_source">Expression source</label>
-          </div>
-          <select id="ad_inline_source" class="text_pole">
-            <option value="ai">Sent with the prompt (no extra request)</option>
-            <option value="main">Main API (extra request)</option>
-            <option value="direct">Secondary API (extra request)</option>
-          </select>
-        </div>
-
-        <div class="pbj-field">
-          <div class="pbj-field-head">
-            <label class="pbj-field-name" for="ad_inline_chance">Image probability (%)</label>
-            <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_chance_info_btn"
-                    title="Show details" aria-label="Show details" aria-expanded="false">
-              <i class="fa-solid fa-circle-info"></i>
-            </button>
-          </div>
-          <small class="pbj-desc" id="ad_inline_chance_info" hidden>Chance of using an inline image for each new reply. 100 = every reply, 0 = never. For “Sent with the prompt”, the instruction is only added to the prompt when the roll succeeds.</small>
-          <input type="number" id="ad_inline_chance" class="text_pole" min="0" max="100" step="1" value="100">
-        </div>
-
-        <div class="pbj-field">
-          <div class="pbj-field-head">
-            <span class="pbj-field-name">Image width (%)</span>
-            <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_width_info_btn"
-                    title="Show details" aria-label="Show details" aria-expanded="false">
-              <i class="fa-solid fa-circle-info"></i>
-            </button>
-          </div>
-          <small class="pbj-desc" id="ad_inline_width_info" hidden>Width of inline images relative to the message text (10–100). Applied by screen size: Phone (≤600px) / Tablet (601–1024px) / PC (&gt;1024px).</small>
-          <div style="display:flex; gap:8px;">
-            <label style="flex:1;"><small>Phone</small><input type="number" id="ad_inline_w_phone" class="text_pole" min="10" max="100" step="1" value="100"></label>
-            <label style="flex:1;"><small>Tablet</small><input type="number" id="ad_inline_w_tablet" class="text_pole" min="10" max="100" step="1" value="60"></label>
-            <label style="flex:1;"><small>PC</small><input type="number" id="ad_inline_w_pc" class="text_pole" min="10" max="100" step="1" value="45"></label>
-          </div>
-        </div>
-
-        <div class="pbj-modes" id="ad_inline_direct_sub" style="padding-left:0;" hidden>
-          <label class="pbj-field" for="ad_inline_provider">
-            <span class="pbj-field-name">Provider</span>
-            <select id="ad_inline_provider" class="text_pole">
-              ${DIRECT_PROVIDER_OPTIONS}
-            </select>
-          </label>
-          <div class="pbj-field">
-            <div class="pbj-field-head">
-              <label class="pbj-field-name" for="ad_inline_model">Model</label>
-            </div>
-            <input type="text" id="ad_inline_model" class="text_pole" placeholder="e.g. gemini-2.5-flash, gpt-4o-mini">
-          </div>
-          <small class="pbj-desc">Independent from the Classifier API above. Uses the API key already saved in SillyTavern for this provider.</small>
-        </div>
-
-        <div class="pbj-field">
-          <div class="pbj-field-head">
-            <label class="pbj-field-name" for="ad_inline_folder">Image Folder <small class="pbj-bt-member-badge" id="ad_inline_member_badge" hidden></small></label>
-            <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_folder_info_btn"
-                    title="Show details" aria-label="Show details" aria-expanded="false">
-              <i class="fa-solid fa-circle-info"></i>
-            </button>
-          </div>
-          <small class="pbj-desc" id="ad_inline_folder_info" hidden style="margin-bottom:4px;">Images in this folder are passed as <code>{{label2}}</code>.</small>
-          <small class="pbj-desc" id="ad_inline_folder_status"></small>
-          <select id="ad_inline_folder" class="text_pole" title="Image set used for inline images"></select>
-        </div>
-
-        <div class="pbj-bt-tpl-editor" id="ad_inline_llm_editor" hidden>
-          <div class="pbj-head pbj-head-row">
-            <span>LLM Prompt</span>
-            <span class="pbj-head-btns">
-              <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_llm_info_btn"
-                      title="Show details" aria-label="Show details" aria-expanded="false">
-                <i class="fa-solid fa-circle-info"></i>
-              </button>
-              <button type="button" class="pbj-reset" id="ad_inline_llm_reset" title="Reset this prompt to default" aria-label="Reset to default">
-                <i class="fa-solid fa-rotate-left"></i>
-              </button>
-            </span>
-          </div>
-          <small class="pbj-desc" id="ad_inline_llm_info" hidden>The instruction sent to the API every time an AI message arrives. The message is split into sections by length (the AI may put an image after any section, including the last one, or answer NONE for a section), and one label is chosen per section so images appear between paragraphs. You can keep several prompts and switch between them with the number tabs; only the selected one is used.</small>
-          <div id="ad_inline_llm_tabs"></div>
-          <div class="pbj-opt pbj-opt-row" id="ad_inline_droplast_row" hidden>
-            <label class="pbj-opt-main" for="ad_inline_droplast">
-              <span class="pbj-opt-title">Remove the last image</span>
-            </label>
-            <span class="pbj-head-btns">
-              <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_droplast_info_btn"
-                      title="Show details" aria-label="Show details" aria-expanded="false">
-                <i class="fa-solid fa-circle-info"></i>
-              </button>
-              <label class="pbj-switch" for="ad_inline_droplast">
-                <input type="checkbox" id="ad_inline_droplast"><span class="pbj-slider"></span>
-              </label>
-            </span>
-          </div>
-          <small class="pbj-desc" id="ad_inline_droplast_desc" hidden>When there are 2 or more images, removes the trailing image attached at the very bottom rather than inserted within the text.</small>
-          <textarea id="ad_inline_llm_prompt" class="text_pole" rows="3"></textarea>
-          <small class="pbj-desc pbj-bt-vars">Available variables: <code>{{label1}}</code>, <code>{{label2}}</code></small>
-        </div>
-
-        <div class="pbj-bt-tpl-editor" id="ad_inline_prompt_editor">
-          <div class="pbj-head pbj-head-row">
-            <span>Inline Prompt</span>
-            <span class="pbj-head-btns">
-              <button type="button" class="pbj-reset pbj-edit-btn" id="ad_inline_prompt_info_btn"
-                      title="Show details" aria-label="Show details" aria-expanded="false">
-                <i class="fa-solid fa-circle-info"></i>
-              </button>
-              <button type="button" class="pbj-reset" id="ad_inline_reset" title="Reset this prompt to default" aria-label="Reset to default">
-                <i class="fa-solid fa-rotate-left"></i>
-              </button>
-            </span>
-          </div>
-          <small class="pbj-desc" id="ad_inline_prompt_info" hidden>Added to the main AI’s prompt at the bottom of the chat every time it generates a reply. It tells the AI to insert expression tags using labels from your folder (e.g. naturally placed at emotional shifts or at the end, up to 1-2 tags). You can keep several prompts and switch between them with the number tabs; only the selected one is used.</small>
-          <div id="ad_inline_tabs"></div>
-          <textarea id="ad_inline_prompt" class="text_pole" rows="4"></textarea>
-          <small class="pbj-desc pbj-bt-vars">Available variables: <code>{{label1}}</code>, <code>{{label2}}</code></small>
-          <small class="pbj-desc pbj-bt-vars">Keep the tag format <code>[expr:LABEL]</code>.</small>
-        </div>
-      </div>
-    </div>
-
-    <div class="pbj-item">
-      <button type="button" id="ad_inline_clear" class="pbj-bt-btn">Remove all inline images in this chat</button>
-    </div>
-
-    <small class="pbj-desc pbj-hint">Click to expand: inline expression source, probability, width, folder, prompt.</small>
-  </fieldset>
-
-  <!-- 박스 3: 감정표현 세부 설정 (접이식 · 컴팩트) -->
+  <!-- 박스 2: 감정표현 세부 설정 (접이식 · 컴팩트) -->
   <fieldset class="pbj-box pbj-collapsible pbj-collapsed pbj-compact" id="ad_ce_adv_box">
     <legend class="pbj-toggle" tabindex="0" role="button" aria-expanded="false">
       <i class="fa-solid fa-sliders"></i>Expression Settings<i class="fa-solid fa-chevron-right pbj-chevron"></i>
@@ -2449,7 +1426,6 @@ function bindPanel(wrap) {
     const sync = () => {
         const s = getSettings();
         setDisabled(byId('ad_expr_sub'), !s.useExpressionsAvatar);
-        setDisabled(byId('ad_inline_sub'), !s.adInlineEnabled);
     };
 
     const bindReveal = (btnId, targetId, focusId = null) => {
@@ -2525,7 +1501,6 @@ function bindPanel(wrap) {
     // 이미지 폴더
     bindReveal('ad_ce_preview_btn', 'ad_ce_preview_wrap');
     bindReveal('ad_ce_folder_info_btn', 'ad_ce_folder_info');
-    bindReveal('ad_inline_folder_info_btn', 'ad_inline_folder_info');
     const onRefresh = () => {
         syncCeControls();
         refreshCeFolderAndFallback(true);
@@ -2543,8 +1518,7 @@ function bindPanel(wrap) {
         renderGroupMemberPicker(wrap);
         applyChatAvatars();
         updateStandingView();
-        renderAllInlineTags();
-        refreshInlinePrompt();
+        notifyJellyCharToggle();
     });
 
     byId('ad_ce_folder_up').addEventListener('click', () => {
@@ -2673,8 +1647,7 @@ function bindPanel(wrap) {
         });
         byId(resetId).addEventListener('click', () => {
             const st = getSettings();
-            const builtin = BUILTIN_PROMPTS[kind]?.[st[set.active]];
-            if (st[set.list][st[set.active]]) st[set.list][st[set.active]].text = builtin ? builtin.text : set.def;
+            if (st[set.list][st[set.active]]) st[set.list][st[set.active]].text = set.def;
             promptLoadToTextarea(wrap, kind);
             saveSettings();
             after?.();
@@ -2682,60 +1655,6 @@ function bindPanel(wrap) {
     };
     bindReveal('ad_llm_prompt_info_btn', 'ad_llm_prompt_info');
     bindPromptSet('llm', 'ad_llm_prompt_reset');
-
-    // ══ 박스 2: 인라인 감정표현 ══
-    bindToggle('ad_inline_enable', 'adInlineEnabled', () => {
-        refreshInlinePrompt();
-        renderAllInlineTags();
-    });
-    bindReveal('ad_inline_enable_info_btn', 'ad_inline_enable_info');
-    bindReveal('ad_inline_chance_info_btn', 'ad_inline_chance_info');
-    bindReveal('ad_inline_droplast_info_btn', 'ad_inline_droplast_desc');
-    bindReveal('ad_inline_prompt_info_btn', 'ad_inline_prompt_info');
-    bindPromptSet('inline', 'ad_inline_reset', () => refreshInlinePrompt());
-    byId('ad_inline_source').addEventListener('change', (e) => {
-        const val = INLINE_SOURCES.includes(e.target.value) ? e.target.value : 'ai';
-        getSettings().adInlineSource = val;
-        saveSettings();
-        syncInlineSourceVisibility(wrap);
-        refreshInlinePrompt();
-    });
-    byId('ad_inline_chance').addEventListener('change', (e) => {
-        const n = Math.min(100, Math.max(0, Math.round(Number(e.target.value))));
-        const val = Number.isFinite(n) ? n : DEFAULTS.adInlineChance;
-        getSettings().adInlineChance = val;
-        e.target.value = String(val);
-        saveSettings();
-    });
-    for (const [id, key] of [['ad_inline_w_phone', 'adInlineWidthPhone'], ['ad_inline_w_tablet', 'adInlineWidthTablet'], ['ad_inline_w_pc', 'adInlineWidthPc']]) {
-        byId(id).addEventListener('change', (e) => {
-            const n = Math.min(100, Math.max(10, Math.round(Number(e.target.value))));
-            const s = getSettings();
-            s[key] = Number.isFinite(n) ? n : DEFAULTS[key];
-            e.target.value = String(s[key]);
-            applyInlineWidth(s);
-            saveSettings();
-        });
-    }
-    byId('ad_inline_clear').addEventListener('click', () => { removeAllInlineImages(); });
-    bindDirectApi('ad_inline_provider', 'ad_inline_model', 'adInlineDirectProvider', 'adInlineDirectModel');
-    bindReveal('ad_inline_llm_info_btn', 'ad_inline_llm_info');
-    bindReveal('ad_inline_width_info_btn', 'ad_inline_width_info');
-    bindPromptSet('inlineLlm', 'ad_inline_llm_reset');
-    bindToggle('ad_inline_droplast', 'adInlineDropLast');
-    byId('ad_inline_folder').addEventListener('change', async (e) => {
-        const ch = getPanelTargetChar();
-        if (!ch) return;
-        const val = String(e.target.value || '');
-        const st = getSettings();
-        if (val) st.adInlineFolders[ch.avatar] = val;
-        else delete st.adInlineFolders[ch.avatar];
-        saveSettings();
-        if (val) { try { await fetchFolderSprites(val); } catch { /* ignore */ } }
-        refreshCeFolderAndFallback();
-        await refreshInlinePrompt();
-        renderAllInlineTags();
-    });
 
     // Default / Fallback Expression
     byId('ad_ce_fallback').addEventListener('change', (e) => {
@@ -2803,9 +1722,7 @@ export function init() {
     initialized = true;
     const s = getSettings();
 
-    const holdingMsgIds = new Set();
-
-    // Peanut 및 공통 아바타 적용기와 연동할 브릿지 등록
+    // Peanut / Jelly 및 공통 아바타 적용기와 연동할 브릿지 등록
     registerButterBridge({
         getExprAvatarPath: (m, ch = null) => {
             if (!isEnabled()) return null;
@@ -2817,7 +1734,24 @@ export function init() {
             }
             return null;
         },
-        isHolding: (msgId) => isEnabled() && holdingMsgIds.has(msgId),
+        isHolding: (msgId) => isEnabled() && isMessageHeld(msgId),
+        getActiveFolder: (ch) => getActiveFolderForChar(ch),
+        isCharDisabled: (ch) => isCharExprDisabled(ch),
+        getSharedOptions: () => {
+            const st = getSettings();
+            return {
+                allowMultiple: Boolean(st.adAllowMultiple),
+                preReveal: Boolean(st.adPreReveal),
+                skipSlash: Boolean(st.adSkipSlash),
+            };
+        },
+        getFolderHints: () => {
+            const st = getSettings();
+            return {
+                folders: Object.values(st.adFolders || {}),
+                savedSubfolders: st.savedSubfolders || [],
+            };
+        },
     });
 
     const ctx = getContext();
@@ -2856,7 +1790,7 @@ export function init() {
         }
     }, 2000);
 
-    // 새 AI 메시지 수신 시 감정·인라인 분류 + 완성본 즉시 표시(adPreReveal)
+    // 새 AI 메시지 수신 시 감정 분류 + 완성본 즉시 표시(adPreReveal)
     if (event_types?.MESSAGE_RECEIVED) {
         eventSource.on(event_types.MESSAGE_RECEIVED, (id) => {
             if (!isEnabled()) return;
@@ -2870,87 +1804,44 @@ export function init() {
             const isTargetChar = Boolean(targetChar && !isCharExprDisabled(targetChar));
 
             const willClassifyAvatar = Boolean(st.useExpressionsAvatar && (st.exprToChat || st.exprToStanding) && !targetMsg?.extra?.expr_avatar);
-            const hasInlineAlready = Boolean(targetMsg?.extra?.inline_label || /\[expr:/i.test(String(targetMsg?.mes || '')));
-            const inlineChancePass = Boolean(st.adInlineEnabled && st.adInlineSource !== 'ai' && !hasInlineAlready && rollInlineChance(st));
-            const shouldHold = Boolean(st.adPreReveal && isTargetChar && (willClassifyAvatar || inlineChancePass));
+            const shouldHold = Boolean(st.adPreReveal && isTargetChar && willClassifyAvatar);
 
-            if (shouldHold) {
-                holdingMsgIds.add(id);
-                const existingEl = document.querySelector(`#chat .mes[mesid="${id}"]`);
-                if (existingEl) existingEl.classList.add('ad-holding');
-            }
-
-            const releaseHold = () => {
-                holdingMsgIds.delete(id);
-                const el = document.querySelector(`#chat .mes[mesid="${id}"]`);
-                if (el && el.classList.contains('ad-holding')) {
-                    const chatBox = document.getElementById('chat');
-                    const nearBottom = chatBox ? (chatBox.scrollHeight - chatBox.scrollTop - chatBox.clientHeight < 150) : false;
-                    el.classList.remove('ad-holding');
-                    if (nearBottom && chatBox) {
-                        requestAnimationFrame(() => { chatBox.scrollTop = chatBox.scrollHeight; });
-                    }
-                }
-            };
+            if (shouldHold) addMessageHold(id, 'butter');
 
             let holdTimer = null;
-            if (shouldHold) holdTimer = setTimeout(releaseHold, 6000);
+            if (shouldHold) holdTimer = setTimeout(() => releaseMessageHold(id, 'butter'), 6000);
 
-            Promise.allSettled([
-                classifyAndStampIndependent(id, true),
-                inlineChancePass ? classifyInlineViaApi(id, true) : Promise.resolve(),
-            ]).then((results) => {
-                if (holdTimer) {
-                    clearTimeout(holdTimer);
-                    holdTimer = null;
-                }
-                const applies = [];
-                for (const r of results) {
-                    if (r.status === 'rejected') console.error('[PB&J Butter] classify error', r.reason);
-                    else if (typeof r.value === 'function') applies.push(r.value);
-                }
-                requestAnimationFrame(() => {
-                    if (isEnabled()) {
-                        for (const fn of applies) {
-                            try { fn(); } catch (e) { console.error('[PB&J Butter] apply error', e); }
+            classifyAndStampIndependent(id, true)
+                .then((applyFn) => {
+                    if (holdTimer) {
+                        clearTimeout(holdTimer);
+                        holdTimer = null;
+                    }
+                    requestAnimationFrame(() => {
+                        if (isEnabled() && typeof applyFn === 'function') {
+                            try { applyFn(); } catch (e) { console.error('[PB&J Butter] apply error', e); }
                         }
+                        if (shouldHold) {
+                            requestAnimationFrame(() => releaseMessageHold(id, 'butter'));
+                        }
+                    });
+                })
+                .catch((err) => {
+                    console.error('[PB&J Butter] classify error', err);
+                    if (holdTimer) {
+                        clearTimeout(holdTimer);
+                        holdTimer = null;
                     }
-                    if (shouldHold) {
-                        requestAnimationFrame(releaseHold);
-                    } else {
-                        releaseHold();
-                    }
+                    if (shouldHold) releaseMessageHold(id, 'butter');
                 });
-            });
         });
     }
-
-    // 생성 직전 인터셉터 (butterknife.js): 과거 [expr:...] 태그 제거 + 인라인 프롬프트 주입
-    registerInterceptor(async (chat, _contextSize, _abort, type) => {
-        if (!isEnabled()) return;
-        if (Array.isArray(chat)) {
-            for (const msg of chat) {
-                if (typeof msg?.mes === 'string' && /\[expr:/i.test(msg.mes)) {
-                    msg.mes = stripInlineTags(msg.mes);
-                }
-            }
-        }
-        if (type === 'quiet' || type === 'impersonate') {
-            const c = getContext();
-            if (typeof c.setExtensionPrompt === 'function') {
-                c.setExtensionPrompt(INLINE_PROMPT_ID, '', 1, 0, false, 0);
-            }
-            return;
-        }
-        await refreshInlinePrompt(true);
-    });
 
     if (event_types?.CHAT_CHANGED) {
         let chatChangeTimer = null;
         eventSource.on(event_types.CHAT_CHANGED, () => {
             if (!isEnabled()) return;
-            holdingMsgIds.clear();
-            inlineLoadTried.clear();
+            clearMessageHolds('butter');
             selectedGroupAvatar = null;
             invalidateExprCache();
             syncCharIfNeeded();
@@ -2960,9 +1851,6 @@ export function init() {
                 syncCharIfNeeded();
                 applyChatAvatars();
                 updateStandingView();
-                if (getSettings().adInlineEnabled) {
-                    refreshInlinePrompt().then(renderAllInlineTags).catch((e) => console.error('[PB&J Butter] inline refresh failed', e));
-                }
             }, 50);
         });
     }
@@ -2998,13 +1886,12 @@ export function init() {
             eventSource.on(event_types[name], (id) => {
                 if (!isEnabled()) return;
                 if (typeof id === 'number') {
-                    if (holdingMsgIds.has(id)) {
+                    if (isMessageHeld(id)) {
                         const el = document.querySelector(`#chat .mes[mesid="${id}"]`);
                         if (el) el.classList.add('ad-holding');
                         return;
                     }
                     applyMessageAvatarById(id);
-                    renderInlineTagsById(id);
                     scheduleStandingView();
                 } else {
                     applyChatAvatars();
@@ -3014,7 +1901,7 @@ export function init() {
         }
     }
 
-    // #chat: 새 메시지 추가 시 ad-holding 즉시 적용 + 아바타/인라인 이미지 반영
+    // #chat: 새 메시지 추가 시 ad-holding 즉시 적용 + 아바타 반영
     const chatEl = document.getElementById('chat');
     if (chatEl) {
         new MutationObserver((mutations) => {
@@ -3039,7 +1926,7 @@ export function init() {
             for (const el of addedMes) {
                 const mesIdAttr = el.getAttribute('mesid');
                 const mesId = mesIdAttr !== null ? Number(mesIdAttr) : NaN;
-                if (st.adPreReveal && Number.isFinite(mesId) && holdingMsgIds.has(mesId)) {
+                if (st.adPreReveal && Number.isFinite(mesId) && isMessageHeld(mesId)) {
                     el.classList.add('ad-holding');
                     continue;
                 }
@@ -3049,11 +1936,6 @@ export function init() {
             }
             if (toApply.length && st.useExpressionsAvatar && st.exprToChat) {
                 applyChatAvatars(toApply);
-            }
-            if (st.adInlineEnabled) {
-                for (const el of addedMes) {
-                    if (!el.classList.contains('ad-holding')) renderInlineTagsInMes(el);
-                }
             }
         }).observe(chatEl, { childList: true });
     }
@@ -3070,15 +1952,9 @@ export function init() {
             syncCharIfNeeded();
             applyChatAvatars();
             updateStandingView();
-            if (st.adInlineEnabled) {
-                refreshInlinePrompt().then(renderAllInlineTags).catch((err) => console.error('[PB&J Butter] inline refresh failed', err));
-            }
         } else {
-            holdingMsgIds.clear();
-            document.querySelectorAll('#chat .mes.ad-holding').forEach((el) => el.classList.remove('ad-holding'));
+            clearMessageHolds('butter');
             hideStandingView();
-            refreshInlinePrompt();
-            renderAllInlineTags();
             applyChatAvatars();
         }
     });

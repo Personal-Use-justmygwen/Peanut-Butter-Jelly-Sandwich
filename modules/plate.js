@@ -37,10 +37,10 @@ const ICONS = {
 
 const MODULES = [
     { key: 'peanut', icon: ICONS.peanut, tab: 'Peanut', title: 'Peanut :: Alter Descriptions', desc: 'Alter Descriptions, Alter Avatars & Persona Alters' },
-    { key: 'butter', icon: ICONS.butter, tab: 'Butter', title: 'Butter :: Expressions',        desc: 'Character expressions, standing/VN mode & inline expression images' },
-    { key: 'jelly',  icon: ICONS.jelly,  tab: 'Jelly',  title: 'Jelly :: Binder',         desc: 'Bind theme, connection, background, QR & CSS (applies to this character only)', perTarget: true },
-    { key: 'toast',  icon: ICONS.toast,  tab: 'Toast',  title: 'Toast :: Tikitaka',       desc: 'Settings for real-time tikitaka (applies to this character only)', perTarget: true },
-    { key: 'crust',  icon: ICONS.crust,  tab: 'Crust',  title: 'Crust :: Misc Tools',     desc: 'Inspect & manage chat/global variables and prompt injections' },
+    { key: 'butter', icon: ICONS.butter, tab: 'Butter', title: 'Butter :: Expressions',        desc: 'Character expressions & standing/VN mode' },
+    { key: 'jelly',  icon: ICONS.jelly,  tab: 'Jelly',  title: 'Jelly :: Inline Expressions',  desc: 'Inline expression images inside chat messages' },
+    { key: 'toast',  icon: ICONS.toast,  tab: 'Toast',  title: 'Toast :: Binder',              desc: 'Bind theme, connection, background, QR & CSS (applies to this character only)', perTarget: true },
+    { key: 'crust',  icon: ICONS.crust,  tab: 'Crust',  title: 'Crust :: Misc Tools',          desc: 'Inspect & manage chat/global variables and prompt injections' },
 ];
 
 // 하단 안내 문구: 캐릭터별 토글 모듈(perTarget)일 때만 표시

@@ -1,7 +1,18 @@
-// pb-shared.js - Peanut(얼터)과 Butter(감정표현)가 함께 쓰는 공통 유틸 & 아바타 브릿지
+// pb-shared.js - Peanut(얼터), Butter(감정표현), Jelly(인라인 감정표현)가 함께 쓰는 공통 유틸 & 브릿지
 import { getContext } from '../../../../extensions.js';
+import { oai_settings } from '../../../../openai.js';
 
 export const CHAT_SAVE_DELAY_MS = 1000;
+export const GENERATE_RAW_TIMEOUT_MS = 60000;
+export const INLINE_TAG_RE = /\[expr:\s*([^\]\n]{1,60}?)\s*\]/gi;
+
+export const DIRECT_PROVIDER_OPTIONS = `
+    <option value="makersuite">Google AI Studio (MakerSuite)</option>
+    <option value="vertexai">Google Vertex AI</option>
+    <option value="openai">OpenAI</option>
+    <option value="claude">Claude</option>
+    <option value="openrouter">OpenRouter</option>
+    <option value="deepseek">DeepSeek</option>`;
 
 /* ---------- 문자열 / 경로 헬퍼 ---------- */
 
@@ -299,10 +310,11 @@ export function restoreTabScroll(scroller, prevScroll, scrollToEnd) {
     else if (right > scroller.scrollLeft + scroller.clientWidth) scroller.scrollLeft = right - scroller.clientWidth;
 }
 
-/* ---------- Peanut ↔ Butter 브릿지 ---------- */
+/* ---------- Peanut ↔ Butter ↔ Jelly 브릿지 ---------- */
 
 let peanutBridge = null;
 let butterBridge = null;
+let jellyBridge = null;
 
 export function registerPeanutBridge(bridge) {
     peanutBridge = bridge;
@@ -310,6 +322,10 @@ export function registerPeanutBridge(bridge) {
 
 export function registerButterBridge(bridge) {
     butterBridge = bridge;
+}
+
+export function registerJellyBridge(bridge) {
+    jellyBridge = bridge;
 }
 
 export function getPeanutSubfoldersAndSlots(ch = null) {
@@ -320,8 +336,88 @@ export function addPeanutSubfolder(saveKey) {
     peanutBridge?.addSubfolder?.(saveKey);
 }
 
+export function getButterActiveFolder(ch = null) {
+    return butterBridge?.getActiveFolder?.(ch) || '';
+}
+
+export function isButterCharDisabled(ch = null) {
+    return Boolean(butterBridge?.isCharDisabled?.(ch));
+}
+
+export function getButterSharedOptions() {
+    return butterBridge?.getSharedOptions?.() || {
+        allowMultiple: true,
+        preReveal: true,
+        skipSlash: false,
+    };
+}
+
+export function getButterFolderHints() {
+    return butterBridge?.getFolderHints?.() || { folders: [], savedSubfolders: [] };
+}
+
+export function getJellyInlineTagLabel(mes, availableLabels, ch = null) {
+    return jellyBridge?.getInlineTagLabel?.(mes, availableLabels, ch) || '';
+}
+
+export function notifyJellyRenderById(msgId) {
+    jellyBridge?.renderInlineTagsById?.(msgId);
+}
+
+export function notifyJellyFoldersUpdated() {
+    jellyBridge?.onButterFoldersUpdated?.();
+}
+
+export function notifyJellyCharToggle() {
+    jellyBridge?.onButterCharToggle?.();
+}
+
+/* ---------- 완성본 즉시 표시(ad-holding) 공용 코디네이터 ---------- */
+
+const messageHolds = new Map(); // msgId -> Set<owner>
+
+export function addMessageHold(msgId, owner) {
+    let owners = messageHolds.get(msgId);
+    if (!owners) {
+        owners = new Set();
+        messageHolds.set(msgId, owners);
+    }
+    owners.add(owner);
+    const el = document.querySelector(`#chat .mes[mesid="${msgId}"]`);
+    if (el) el.classList.add('ad-holding');
+}
+
+export function releaseMessageHold(msgId, owner) {
+    const owners = messageHolds.get(msgId);
+    if (owners) {
+        owners.delete(owner);
+        if (owners.size > 0) return;
+        messageHolds.delete(msgId);
+    }
+    const el = document.querySelector(`#chat .mes[mesid="${msgId}"]`);
+    if (el && el.classList.contains('ad-holding')) {
+        const chatBox = document.getElementById('chat');
+        const nearBottom = chatBox ? (chatBox.scrollHeight - chatBox.scrollTop - chatBox.clientHeight < 150) : false;
+        el.classList.remove('ad-holding');
+        if (nearBottom && chatBox) {
+            requestAnimationFrame(() => { chatBox.scrollTop = chatBox.scrollHeight; });
+        }
+    }
+}
+
+export function clearMessageHolds(owner) {
+    for (const [msgId, owners] of [...messageHolds.entries()]) {
+        if (!owners.has(owner)) continue;
+        releaseMessageHold(msgId, owner);
+    }
+}
+
+export function isMessageHeld(msgId) {
+    return Boolean(messageHolds.get(msgId)?.size);
+}
+
 export function isButterHolding(msgId) {
-    return Boolean(butterBridge?.isHolding?.(msgId));
+    return isMessageHeld(msgId) || Boolean(butterBridge?.isHolding?.(msgId));
 }
 
 export function defaultAvatarUrl(ch) {
@@ -495,4 +591,212 @@ export async function fetchAllSpriteGroups(ch) {
         }
     }
     return { baseFolder, groups };
+}
+
+/* ---------- Butter & Jelly 공용 분류 / 이미지 / 폴더 헬퍼 ---------- */
+
+export function withTimeout(promise, ms, label = 'request') {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out (${ms}ms)`)), ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+// 슬래시 명령어로 만들어진 메시지 (/sendas, /comment, /sys 등) 판별. 유저 메시지는 제외
+const SLASH_MODEL = 'slash command';
+export function isSlashMade(msg) {
+    return Boolean(msg) && !msg.is_user && Boolean(msg.extra)
+        && (msg.extra.model === SLASH_MODEL || msg.extra.type === 'comment');
+}
+
+export const plainMessageText = (m) => String(m?.mes || '').replace(INLINE_TAG_RE, '').replace(/[*"]/g, '').trim();
+export const uniqueLabels = (sprites) => [...new Set((sprites || []).map(sp => sp.label).filter(Boolean))];
+export const formatLabels = (labels) => labels.map(l => `"${l}"`).join(', ');
+
+export function fillSelect(el, options, selected) {
+    el.replaceChildren(...options.map(([value, label]) => new Option(label, value)));
+    if (selected !== undefined) el.value = selected;
+}
+
+const preloadedUrls = new Set();
+export function isImagePreloaded(src) {
+    return Boolean(src) && preloadedUrls.has(src);
+}
+
+export function preloadImage(src, timeoutMs = 3000) {
+    if (!src || preloadedUrls.has(src)) return Promise.resolve();
+    return new Promise((resolve) => {
+        let settled = false;
+        const done = (ok = false) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (ok) {
+                if (preloadedUrls.size >= 300) preloadedUrls.clear();
+                preloadedUrls.add(src);
+            }
+            resolve();
+        };
+        const timer = setTimeout(() => done(false), timeoutMs);
+        const img = new Image();
+        const finishOk = () => (typeof img.decode === 'function' ? img.decode().catch(() => {}).finally(() => done(true)) : done(true));
+        img.onload = finishOk;
+        img.onerror = () => done(false);
+        img.src = src;
+        if (img.complete && img.naturalWidth > 0) finishOk();
+    });
+}
+
+const PROVIDER_MODEL_FIELD = { makersuite: 'google_model' };
+export function getProviderDefaultModel(source) {
+    if (!oai_settings || !source) return '';
+    const field = PROVIDER_MODEL_FIELD[source] || `${source}_model`;
+    return String(oai_settings[field] || '');
+}
+
+export async function callDirectClassifierApi(sysPrompt, userText, { provider = 'makersuite', model: modelName = '' } = {}) {
+    const source = provider || 'makersuite';
+    const model = String(modelName ?? '').trim() || getProviderDefaultModel(source) || 'gemini-2.5-flash';
+
+    const requestBody = {
+        chat_completion_source: source,
+        messages: [
+            { role: 'system', content: sysPrompt },
+            { role: 'user', content: userText },
+        ],
+        model,
+        max_tokens: 512,
+        temperature: 0,
+        stream: false,
+    };
+
+    if (oai_settings) {
+        if (source === 'vertexai') {
+            requestBody.vertexai_auth_mode = oai_settings.vertexai_auth_mode;
+            requestBody.vertexai_region = oai_settings.vertexai_region;
+            requestBody.vertexai_express_project_id = oai_settings.vertexai_express_project_id;
+        } else if (source === 'custom') {
+            requestBody.custom_url = oai_settings.custom_url;
+            requestBody.custom_include_body = oai_settings.custom_include_body;
+            requestBody.custom_exclude_body = oai_settings.custom_exclude_body;
+            requestBody.custom_include_headers = oai_settings.custom_include_headers;
+        } else if (source === 'azure_openai') {
+            requestBody.azure_base_url = oai_settings.azure_base_url;
+            requestBody.azure_deployment_name = oai_settings.azure_deployment_name;
+            requestBody.azure_api_version = oai_settings.azure_api_version;
+        }
+        if (oai_settings.reverse_proxy && ['openai', 'claude', 'makersuite', 'mistralai', 'deepseek', 'xai'].includes(source)) {
+            requestBody.reverse_proxy = oai_settings.reverse_proxy;
+            requestBody.proxy_password = oai_settings.proxy_password;
+        }
+    }
+
+    const res = await fetchWithTimeout('/api/backends/chat-completions/generate', {
+        method: 'POST',
+        headers: getContext().getRequestHeaders(),
+        body: JSON.stringify(requestBody),
+    });
+    if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(`Direct API failed (${res.status}): ${errText}`);
+    }
+    const data = await res.json();
+    const geminiParts = data?.candidates?.[0]?.content?.parts;
+    const geminiText = Array.isArray(geminiParts)
+        ? (geminiParts.filter(p => !p?.thought && typeof p?.text === 'string').map(p => p.text).join('') || geminiParts[0]?.text)
+        : undefined;
+    return (
+        data?.choices?.[0]?.message?.content ??
+        geminiText ??
+        data?.content?.[0]?.text ??
+        data?.text ??
+        ''
+    );
+}
+
+let allSpriteFoldersCache = null;
+let discoverInFlight = null;
+
+export function getCachedSpriteFolders() {
+    return allSpriteFoldersCache || [];
+}
+
+export function upsertFolderCacheEntry(folderName, count) {
+    const safe = safeFolderName(folderName);
+    if (!safe || !Array.isArray(allSpriteFoldersCache)) return;
+    const idx = allSpriteFoldersCache.findIndex(f => f.folder === safe);
+    if (count > 0) {
+        if (idx >= 0) allSpriteFoldersCache[idx].count = count;
+        else {
+            allSpriteFoldersCache.push({ folder: safe, count });
+            allSpriteFoldersCache.sort((a, b) => a.folder.localeCompare(b.folder));
+        }
+    } else if (idx >= 0) {
+        allSpriteFoldersCache.splice(idx, 1);
+    }
+}
+
+export async function invalidateFolderCache(folderName) {
+    const safe = safeFolderName(folderName);
+    if (!safe) return;
+    spriteListCache.delete(safe);
+    const updated = await fetchFolderSprites(safe, true);
+    upsertFolderCacheEntry(safe, updated.length);
+}
+
+export async function discoverAllSpriteFolders(force = false) {
+    if (force) {
+        spriteListCache.clear();
+        allSpriteFoldersCache = null;
+    }
+    if (allSpriteFoldersCache && allSpriteFoldersCache.length > 0 && !force) return allSpriteFoldersCache;
+    if (discoverInFlight && !force) return discoverInFlight;
+
+    const ctx = getContext();
+    const chars = Array.isArray(ctx.characters) ? ctx.characters : [];
+    if (!chars.length) return [];
+
+    discoverInFlight = (async () => {
+        const candidates = new Set();
+
+        for (const ch of chars) {
+            if (!ch) continue;
+            if (ch.name) candidates.add(ch.name.trim());
+            if (ch.avatar) candidates.add(stripExtension(ch.avatar));
+        }
+        for (const ov of (ctx.extensionSettings?.expressionOverrides || [])) {
+            if (ov?.path) {
+                candidates.add(ov.path);
+                if (ov.path.includes('/')) candidates.add(ov.path.split('/')[0]);
+            }
+        }
+        const { folders, savedSubfolders } = getButterFolderHints();
+        for (const f of folders) {
+            if (f) {
+                candidates.add(f);
+                if (f.includes('/')) candidates.add(f.split('/')[0]);
+            }
+        }
+        for (const sub of savedSubfolders) {
+            if (sub) candidates.add(sub);
+        }
+
+        const results = await runWithConcurrency(
+            [...candidates].map(safeFolderName).filter(Boolean),
+            async (folder) => {
+                const list = await fetchFolderSprites(folder);
+                return { folder, count: list.length };
+            },
+        );
+
+        allSpriteFoldersCache = results
+            .filter(r => r.count > 0)
+            .sort((a, b) => a.folder.localeCompare(b.folder));
+        return allSpriteFoldersCache;
+    })().finally(() => {
+        discoverInFlight = null;
+    });
+
+    return discoverInFlight;
 }

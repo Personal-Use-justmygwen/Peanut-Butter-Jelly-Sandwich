@@ -1,1084 +1,1358 @@
-// toast.js - 토스트 (구 티키타카)
-// 프롬프트가 만들어지기 직전에
-//   1) 각 메시지 앞에 시간 스탬프를 붙이고 (프롬프트 사본에만 적용)
-//   2) 답장 간격이 길면 "이만큼 지났다"는 알림을 시스템 메시지로 끼워 넣는다.
-// 설정: getAllSettings().toast
-// 의존: settings.js, butterknife.js
+// toast.js - Toast (구 Bind a Few More / 구 Jelly)
+// 하는 일: 캐릭터/그룹별로 테마, 연결(프로파일/프리셋+모델), 배경, QR 세트, 추가 CSS를 바인딩
+// 설정 키: getAllSettings().toast (구 jelly 또는 단독 확장 char_binder 설정이 있으면 최초 1회 자동 마이그레이션)
+// 의존: settings.js
 
+import { extension_settings, getContext, saveMetadataDebounced } from '../../../../extensions.js';
+import {
+    eventSource,
+    event_types,
+    getRequestHeaders,
+    chat_metadata,
+    getCurrentChatId,
+    main_api,
+} from '../../../../../script.js';
+import * as backgroundsModule from '../../../../backgrounds.js';
+import { Popup, POPUP_TYPE, POPUP_RESULT } from '../../../../popup.js';
 import { getAllSettings, saveSettings } from './settings.js';
-import { registerInterceptor } from './butterknife.js';
 
 const KEY = 'toast';
-const PROMPT_SLOT = 'msg_gap_awareness';   // 예전 단독 확장과 같은 슬롯 이름 유지
-const REALTIME_SLOT = 'pbj_toast_realtime'; // 리얼타임 현재 시간 프롬프트 슬롯
-
-// setExtensionPrompt에 넘길 값들 (숫자만 있으면 나중에 못 알아봄)
-const IN_PROMPT = 0;      // After Main Prompt / Story String
-const IN_CHAT = 1;        // In-chat @ Depth
-const BEFORE_PROMPT = 2;  // Before Main Prompt / Story String
-const ROLE_SYSTEM = 0;
+const OLD_MODULE = 'char_binder'; // 예전 단독 확장 저장 키 (자동 마이그레이션용)
+const EXT_NAME = 'Toast :: Binder';
+const CSS_TAG_ATTR = 'data-cb-css';
+const openCssIds = new Set();
+// ST 배경 Lock이 채팅 메타데이터에 저장되는 키 (backgrounds.js 의 BG_METADATA_KEY 와 동일)
+const BG_METADATA_KEY = 'custom_background';
 
 const DEFAULTS = {
-    // 공통 (캐릭터/그룹별 활성화 및 시간대)
-    enabledTargets: {},  // { [characterAvatar | "group:<id>"]: true | false }
-    targetTimezones: {}, // { [characterAvatar | "group:<id>"]: "America/New_York" } — 비어 있으면 기기 로컬 시간
-
-    // 1. Message Gap
-    gapNotice: true,
-    minGapSec: 1800, // 30분
-    minGapUnit: 'min',
-    gapPos: IN_CHAT,
-    gapDepth: 0,
-    gapRole: ROLE_SYSTEM,
-    tplUserDelay:
-        "[Notice: {{user}} replied {{gap}} after {{char}}'s last message.]",
-    tplSelfContinuous:
-        "[Notice: {{user}} has NOT replied to {{char}}'s last message. {{gap}} have passed since then. " +
-        "The next message is a consecutive message from {{char}} alone, following {{char}}'s previous message.]",
-
-    // 2. Real-Time
-    realtime: true,
-    realtimePos: IN_CHAT,
-    realtimeDepth: 4,
-    realtimeRole: ROLE_SYSTEM,
-    realtimeTpl: '[current time: {{time}} {{date}}]',
-
-    // 3. Prompt Timestamps
-    stamp: false,
-    stampFormat: 'YYYY-MM-DD ddd HH:mm',
-    stampLastN: 20, // 0 = 전부
-    stripEchoedStamp: false,
-
-    // 4. Other Settings
-    defaultEnabled: false,      // 따로 껐켰 설정 안 한 캐릭터의 기본값 (기본 꺼짐)
-    defaultEnabledGroup: false, // 따로 껐켰 설정 안 한 그룹의 기본값 (기본 꺼짐)
-    ignoreSlashCommands: true,
+    defaultEnabled: true,       // 따로 껐켰 설정 안 한 캐릭터의 기본값 (기본 켜짐)
+    defaultEnabledGroup: true,  // 따로 껐켰 설정 안 한 그룹의 기본값 (기본 켜짐)
+    enabledTargets: {},         // { [characterAvatar | "group:<id>"]: true | false }
+    bgColumns: 3,
+    bgPreload: false,      // 바인딩된 배경 이미지를 미리 받아 메모리에 잡아 둘지 (기본 꺼짐)
+    // { [characterAvatar | "group:<id>"]: { enabled, theme, connMode('preset'|'profile'), profile, preset, source, model, background, qrSets[], cssSnippets[{ id, name, css, enabled }] } }
+    bindings: {},
 };
 
-// 자주 쓰는 주요 시간대 (구형 모바일 브라우저 폴백 겸용)
-const COMMON_TIMEZONES = [
-    ['Asia/Seoul', 'Seoul (Asia/Seoul)'],
-    ['Asia/Tokyo', 'Tokyo (Asia/Tokyo)'],
-    ['America/New_York', 'New York (America/New_York)'],
-    ['America/Chicago', 'Chicago (America/Chicago)'],
-    ['America/Denver', 'Denver (America/Denver)'],
-    ['America/Los_Angeles', 'Los Angeles (America/Los_Angeles)'],
-    ['America/Toronto', 'Toronto (America/Toronto)'],
-    ['America/Vancouver', 'Vancouver (America/Vancouver)'],
-    ['Pacific/Honolulu', 'Honolulu (Pacific/Honolulu)'],
-    ['Europe/London', 'London (Europe/London)'],
-    ['Europe/Paris', 'Paris (Europe/Paris)'],
-    ['Europe/Berlin', 'Berlin (Europe/Berlin)'],
-    ['Europe/Rome', 'Rome (Europe/Rome)'],
-    ['Europe/Madrid', 'Madrid (Europe/Madrid)'],
-    ['Europe/Moscow', 'Moscow (Europe/Moscow)'],
-    ['Asia/Shanghai', 'Shanghai / Beijing (Asia/Shanghai)'],
-    ['Asia/Hong_Kong', 'Hong Kong (Asia/Hong_Kong)'],
-    ['Asia/Taipei', 'Taipei (Asia/Taipei)'],
-    ['Asia/Singapore', 'Singapore (Asia/Singapore)'],
-    ['Asia/Bangkok', 'Bangkok (Asia/Bangkok)'],
-    ['Asia/Dubai', 'Dubai (Asia/Dubai)'],
-    ['Australia/Sydney', 'Sydney (Australia/Sydney)'],
-    ['Pacific/Auckland', 'Auckland (Pacific/Auckland)'],
-    ['UTC', 'UTC'],
-];
+let backgroundList = [];   // [{ file, thumb }]
+let selectedBg = '';
+let qrTimer = null;
+let lastQrKey = '';        // "chatId|세트목록" — 이미 QR 연결을 확인한 상태
+let refreshTargetFn = null;
 
-const ctx = () => SillyTavern.getContext();
-const getMoment = () => SillyTavern.libs?.moment ?? window.moment;
+// ------------------------------------------------------------------
+// 공용 헬퍼
+// ------------------------------------------------------------------
 
+// 화면에 보이는지 (jQuery 의 :visible 과 달리 레이아웃을 강제하지 않는다)
+function isShown(el) {
+    if (!el) return false;
+    return typeof el.checkVisibility === 'function' ? el.checkVisibility() : el.getClientRects().length > 0;
+}
 
-/* ---------- 1. 설정 ---------- */
+// Enter / Space 를 누르면 fn 을 부르고 기본 동작은 막는다 (클릭처럼 쓰는 버튼용)
+function activateOnKey(e, fn) {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    e.preventDefault();
+    fn();
+}
 
-// 저장 객체 자체를 돌려줘야 saveSettings()가 변경분을 저장함.
-// (복사본을 만들면 저장이 안 되니까 빠진 키만 제자리에서 채운다)
+// 팝업 안에 들어갈 내용 틀 (제목 포함). title 은 문자열 또는 노드/jQuery 배열
+function createPopupContent(title) {
+    const $content = $('<div class="char-binder-settings cb-popup"></div>');
+    const $title = $('<h3 class="cb-popup-title"></h3>');
+    if (typeof title === 'string') $title.text(title);
+    else $title.append(...title);
+    return $content.append($title);
+}
+
+function createMenuPopup($content, options = {}) {
+    return new Popup($content[0], POPUP_TYPE.TEXT, '', { okButton: 'Close', allowVerticalScrolling: true, ...options });
+}
+
+function getBackgroundPath(file) {
+    if (typeof backgroundsModule.getBackgroundPath === 'function') return backgroundsModule.getBackgroundPath(file);
+    return `backgrounds/${encodeURIComponent(file)}`;
+}
+
+function plain(v) {
+    return String(v ?? '').replace(/[<>]/g, '');
+}
+
+const MODEL_NAME_MAX = 200;
+function sanitizeModelName(v) {
+    return String(v ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, MODEL_NAME_MAX);
+}
+
+function debounce(fn, ms) {
+    let t = null;
+    return (...args) => {
+        clearTimeout(t);
+        t = setTimeout(() => fn(...args), ms);
+    };
+}
+
+// ------------------------------------------------------------------
+// 설정 / 대상 판별
+// ------------------------------------------------------------------
+
+// 예전 jelly(바인더) 또는 단독 확장(char_binder)의 설정이 있고 toast 에 아직 바인딩이 없으면 최초 1회 가져온다
+function migrateOldSettings() {
+    const s = getSettings();
+    let changed = false;
+
+    if (!s._migratedFromJelly) {
+        const prevJelly = getAllSettings().jelly;
+        if (prevJelly && !Object.keys(s.bindings).length) {
+            if (typeof prevJelly.defaultEnabled === 'boolean') s.defaultEnabled = prevJelly.defaultEnabled;
+            if (typeof prevJelly.defaultEnabledGroup === 'boolean') s.defaultEnabledGroup = prevJelly.defaultEnabledGroup;
+            if (typeof prevJelly.bgColumns === 'number') s.bgColumns = prevJelly.bgColumns;
+            if (typeof prevJelly.bgPreload === 'boolean') s.bgPreload = prevJelly.bgPreload;
+            if (prevJelly.enabledTargets && typeof prevJelly.enabledTargets === 'object') {
+                s.enabledTargets = JSON.parse(JSON.stringify(prevJelly.enabledTargets));
+            }
+            if (prevJelly.bindings && typeof prevJelly.bindings === 'object' && Object.keys(prevJelly.bindings).length) {
+                s.bindings = JSON.parse(JSON.stringify(prevJelly.bindings));
+            }
+        }
+        s._migratedFromJelly = true;
+        changed = true;
+    }
+
+    if (!s._migratedFromCharBinder) {
+        const old = extension_settings[OLD_MODULE];
+        if (old && !Object.keys(s.bindings).length) {
+            if (typeof old.bgColumns === 'number') s.bgColumns = old.bgColumns;
+            if (typeof old.bgPreload === 'boolean') s.bgPreload = old.bgPreload;
+            if (old.bindings && typeof old.bindings === 'object') {
+                s.bindings = JSON.parse(JSON.stringify(old.bindings));
+            }
+        }
+        s._migratedFromCharBinder = true;
+        changed = true;
+    }
+
+    if (changed) saveSettings();
+}
+
 function getSettings() {
     const pantry = getAllSettings();
     if (!pantry[KEY]) pantry[KEY] = {};
     const s = pantry[KEY];
     for (const [k, v] of Object.entries(DEFAULTS)) {
-        if (s[k] === undefined) s[k] = typeof v === 'object' && v !== null ? JSON.parse(JSON.stringify(v)) : v; // structuredClone 은 구형 Safari 에 없음
+        if (s[k] === undefined) s[k] = typeof v === 'object' && v !== null ? JSON.parse(JSON.stringify(v)) : v;
     }
+    if (!s.bindings || typeof s.bindings !== 'object') s.bindings = {};
     if (!s.enabledTargets || typeof s.enabledTargets !== 'object') s.enabledTargets = {};
-    if (!s.targetTimezones || typeof s.targetTimezones !== 'object') s.targetTimezones = {};
     return s;
 }
 
-// 현재 열린 캐릭터 또는 그룹 식별 (Bind a Few More 와 동일한 키 규칙)
 function getTarget() {
-    const c = ctx();
-    if (c.groupId) {
-        const group = c.groups?.find((g) => String(g.id) === String(c.groupId));
-        return { key: `group:${c.groupId}`, name: group?.name ?? `Group ${c.groupId}`, isGroup: true };
+    const ctx = getContext();
+    if (ctx.groupId) {
+        const group = ctx.groups?.find(g => String(g.id) === String(ctx.groupId));
+        return { key: `group:${ctx.groupId}`, name: group?.name ?? `Group ${ctx.groupId}`, isGroup: true };
     }
-    if (c.characterId !== undefined && c.characterId !== null) {
-        const ch = c.characters?.[c.characterId];
+    if (ctx.characterId !== undefined && ctx.characterId !== null) {
+        const ch = ctx.characters?.[ctx.characterId];
         if (ch?.avatar) return { key: ch.avatar, name: ch.name, isGroup: false };
     }
     return null;
 }
 
-function isTargetEnabled(target = getTarget()) {
-    if (!target) return false;
+// 현재(또는 지정한) 캐릭터/그룹의 저장된 바인딩. 없으면 null
+function getCurrentBinding(target = getTarget()) {
+    return target ? (getSettings().bindings[target.key] ?? null) : null;
+}
+
+// key(캐릭터 avatar 또는 "group:<id>")만으로 켜짐 여부를 판정한다.
+// 켜짐 판정은 반드시 여기를 거친다 (b.enabled 만 보면 기본값 설정과 어긋남)
+function isKeyEnabled(key) {
     const s = getSettings();
-    const val = s.enabledTargets[target.key];
+    const b = s.bindings[key];
+    if (b && b.enabled !== undefined) return b.enabled !== false;
+    const val = s.enabledTargets[key];
     if (val !== undefined) return !!val;
-    return target.isGroup ? !!s.defaultEnabledGroup : !!s.defaultEnabled;
+    return key.startsWith('group:') ? !!s.defaultEnabledGroup : !!s.defaultEnabled;
+}
+
+function isTargetEnabled(target = getTarget()) {
+    return !!target && isKeyEnabled(target.key);
 }
 
 function setTargetEnabled(target, on) {
     if (!target) return;
-    getSettings().enabledTargets[target.key] = !!on;
+    const s = getSettings();
+    const b = s.bindings[target.key];
+    if (b) b.enabled = !!on;
+    s.enabledTargets[target.key] = !!on;
     saveSettings();
 }
 
-function getTargetTzConfig(target = getTarget()) {
-    if (!target) return { enabled: false, tz: '' };
-    const raw = getSettings().targetTimezones[target.key];
-    if (typeof raw === 'string') return { enabled: !!raw, tz: raw };
-    return { enabled: !!raw?.enabled, tz: raw?.tz || '' };
+function isEmptyBinding(b) {
+    return !b.theme && b.connMode !== 'profile' && !b.profile && !b.preset && !b.source && !b.model && !b.background && !(b.qrSets ?? []).length && !(b.cssSnippets ?? []).length;
 }
 
-function getTargetTimezone(target = getTarget()) {
-    const cfg = getTargetTzConfig(target);
-    return cfg.enabled ? cfg.tz : '';
+// 저장된 설정이 하나라도 있는지. qrNames 는 ST 쪽에 연결된 QR 세트 이름 (캐릭터용)
+function hasSavedSettings(b, qrNames = []) {
+    return (!!b && !isEmptyBinding(b)) || qrNames.length > 0;
 }
 
-function setTargetTzConfig(target, patch) {
-    if (!target) return;
-    const next = { ...getTargetTzConfig(target), ...patch };
-    const map = getSettings().targetTimezones;
-    if (!next.enabled && !next.tz) delete map[target.key];
-    else map[target.key] = next;
-    saveSettings();
+// ------------------------------------------------------------------
+// Quick Reply
+// ------------------------------------------------------------------
+
+function getQrApi() {
+    return window.quickReplyApi ?? null;
 }
 
+function qrAvailable() {
+    return !!getQrApi()?.settings;
+}
 
-/* ---------- 1-2. 시간대 변환 (Intl.DateTimeFormat — 써머타임 자동 반영) ---------- */
+function listAllQrSets() {
+    return getQrApi()?.listSets().map(String) ?? [];
+}
 
-function getLocalTimezone() {
+function ensureQrDom(cfg) {
+    if (cfg && !cfg.setListDom) cfg.setListDom = document.createElement('div');
+    return cfg ?? null;
+}
+
+function getCharQrConfig(target) {
+    const s = getQrApi()?.settings;
+    const cfg = s?.charConfig;
+    if (!target || target.isGroup || !cfg || s.characterConfigs?.[target.key] !== cfg) return null;
+    return ensureQrDom(cfg);
+}
+
+function getChatQrConfig() {
+    return ensureQrDom(getQrApi()?.settings?.chatConfig);
+}
+
+function qrSetNames(cfg) {
+    return (cfg?.setList ?? []).map(l => l.set?.name).filter(Boolean);
+}
+
+function syncQrConfig(cfg, names, { removeMissing = true } = {}) {
+    const api = getQrApi();
+    const current = qrSetNames(cfg);
+    for (const name of names) {
+        if (current.includes(name)) continue;
+        const set = api.getSetByName(name);
+        if (set) cfg.addSet(set, true);
+    }
+    if (removeMissing) removeQrNames(cfg, current.filter(n => !names.includes(n)));
+}
+
+function releaseGroupQr(names) {
+    if (!names.length || !qrAvailable()) return;
     try {
-        return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-    } catch {
-        return 'UTC';
+        removeQrNames(getChatQrConfig(), names);
+    } catch (err) {
+        console.warn(`[${EXT_NAME}] Failed to release group QR sets`, err);
     }
 }
 
-// 타임존별 DateTimeFormat 인스턴스 캐시 (메시지마다 재생성 방지)
-const zonedFmtCache = new Map();
-function getZonedFormatter(tz) {
-    let fmt = zonedFmtCache.get(tz);
-    if (!fmt) {
-        fmt = new Intl.DateTimeFormat('en-US', {
-            timeZone: tz,
-            year: 'numeric',
-            month: '2-digit',
-            day: '2-digit',
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit',
-            hour12: false, // hourCycle 미지원 구형 엔진 대비 (자정이 24로 나오면 아래에서 0으로 보정)
-        });
-        zonedFmtCache.set(tz, fmt);
-    }
-    return fmt;
-}
-
-// Date 객체를 지정한 IANA 타임존의 현지 시각 moment 객체로 변환한다 (써머타임 자동 적용)
-function toZonedMoment(dateOrMoment, tz) {
-    const moment = getMoment();
-    const m = moment.isMoment(dateOrMoment) ? dateOrMoment : moment(dateOrMoment);
-    if (!tz) return m;
-    try {
-        const parts = getZonedFormatter(tz).formatToParts(m.toDate());
-        const get = (type) => Number(parts.find((p) => p.type === type)?.value ?? 0);
-        const hour = get('hour') === 24 ? 0 : get('hour');
-        // UTC 로 만들어야 기기 로컬 시간대의 써머타임 공백에 걸려 1시간 밀리는 일이 없다 (format 전용 값)
-        return moment.utc([get('year'), get('month') - 1, get('day'), hour, get('minute'), get('second')]);
-    } catch {
-        return m;
+function removeQrNames(cfg, names) {
+    const api = getQrApi();
+    if (!cfg || !api) return;
+    const current = qrSetNames(cfg);
+    for (const name of names) {
+        if (!current.includes(name)) continue;
+        const set = api.getSetByName(name);
+        if (set) cfg.removeSet(set);
     }
 }
 
-// 옵션 조합별 Intl.DateTimeFormat 캐시 (생성 비용이 커서 tz+옵션마다 한 번만 만든다)
-const optFmtCache = new Map();
-function formatWithTz(tz, opts, date) {
-    const key = `${tz}|${JSON.stringify(opts)}`;
-    let fmt = optFmtCache.get(key);
-    if (!fmt) {
-        fmt = new Intl.DateTimeFormat('en-US', { timeZone: tz, ...opts });
-        optFmtCache.set(key, fmt);
-    }
-    return fmt.format(date);
-}
+function applyGroupQr(b, force = false) {
+    const wanted = b?.qrSets ?? [];
+    const cfg = getChatQrConfig();
+    if (!wanted.length || !cfg) return;
 
-// 지정한 타임존의 현재 시각으로 날짜/시간 매크로를 치환한다
-// (잘못된 tz 여도 던지지 않고 기기 시간대로 되돌려, 생성이 막히지 않게 한다)
-function applyTimezoneMacros(tpl, tz) {
-    const localTz = getLocalTimezone();
-    if (!tz) return tpl.replaceAll('{{timezone}}', localTz);
+    const key = `${getCurrentChatId()}|${wanted.join('\u0001')}`;
+    if (!force && key === lastQrKey) return;
+    lastQrKey = key;
 
     try {
-        const now = new Date();
-        const zoned = toZonedMoment(now, tz);
-        const vars = {
-            timezone: tz,
-            time: formatWithTz(tz, { hour: 'numeric', minute: '2-digit', hour12: true }, now),
-            date: formatWithTz(tz, { year: 'numeric', month: 'long', day: 'numeric' }, now),
-            weekday: formatWithTz(tz, { weekday: 'long' }, now),
-            isotime: zoned.format('HH:mm'),
-            isodate: zoned.format('YYYY-MM-DD'),
-        };
-        let out = tpl;
-        for (const [k, v] of Object.entries(vars)) {
-            out = out.replaceAll(`{{${k}}}`, v);
+        syncQrConfig(cfg, wanted, { removeMissing: false });
+    } catch (err) {
+        console.warn(`[${EXT_NAME}] Failed to link group QR sets`, err);
+    }
+}
+
+function scheduleQr(target, b, delay, force = false) {
+    clearTimeout(qrTimer);
+    qrTimer = setTimeout(() => {
+        if (getTarget()?.key !== target.key) return; // 그 사이 다른 채팅으로 넘어갔으면 적용하지 않음
+        if (target.isGroup) applyGroupQr(b, force);
+        refreshQrStatus();
+    }, delay);
+}
+
+// ------------------------------------------------------------------
+// 테마 / 프리셋 / 배경 / CSS 적용
+// ------------------------------------------------------------------
+
+function switchSelect($sel, wantedText) {
+    const sel = $sel[0];
+    if (!sel || !wantedText) return false;
+    if (sel.selectedOptions[0]?.textContent.trim() === wantedText) return false;
+    const opt = Array.from(sel.options).find(o => o.textContent.trim() === wantedText);
+    if (!opt) return false;
+    $sel.val(opt.value).trigger('change');
+    return true;
+}
+
+function applyTheme(name) {
+    if (switchSelect($('#themes'), name)) scheduleCssBump();
+}
+
+function applyPreset(name) {
+    if (main_api !== 'openai') return;
+    switchSelect($('#settings_preset_openai'), name);
+}
+
+const MODEL_FIELD_BY_SOURCE = {
+    makersuite: '#model_google_select',
+    custom: '#custom_model_id',
+    azure_openai: '#azure_openai_model',
+};
+
+function findModelField(source) {
+    const mapped = MODEL_FIELD_BY_SOURCE[source];
+    return (mapped && document.querySelector(mapped))
+        ?? document.querySelector(`#model_${CSS.escape(source)}_select`)
+        ?? document.querySelector(`#${CSS.escape(source)}_form select[id^="model_"]`);
+}
+
+function setModelValue(source, model) {
+    const el = findModelField(source);
+    if (!el) {
+        console.warn(`[${EXT_NAME}] Could not find a model field for source "${source}".`);
+        return false;
+    }
+    if (el.value === model) return false;
+    if (el.tagName === 'SELECT') {
+        if (!Array.from(el.options).some(o => o.value === model)) {
+            const opt = document.createElement('option');
+            opt.value = model;
+            opt.textContent = model;
+            el.append(opt);
         }
-        return out.replace(/\{\{datetimeformat\s+([^}]+)\}\}/gi, (_m, f) => zoned.format(f.trim()));
-    } catch {
-        return tpl.replaceAll('{{timezone}}', localTz);
+        $(el).val(model).trigger('change');
+    } else {
+        $(el).val(model).trigger('input').trigger('change');
+    }
+    return true;
+}
+
+let modelRunId = 0;
+
+function applyModel(b, delay = 500, notify = true) {
+    const runId = ++modelRunId;
+    const model = sanitizeModelName(b?.model);
+    if (main_api !== 'openai' || !b || (!b.source && !model)) return;
+    const name = plain(getTarget()?.name);
+    setTimeout(() => safeRun('model', () => {
+        if (runId !== modelRunId) return;
+        const $src = $('#chat_completion_source');
+        let switched = false;
+        if (b.source && $src.val() !== b.source && $src.find('option').toArray().some(o => o.value === b.source)) {
+            $src.val(b.source).trigger('change');
+            switched = true;
+        }
+
+        const finish = (modelChanged) => {
+            if (!notify || (!switched && !modelChanged)) return;
+            const label = $src.find('option:selected').text().trim() || String($src.val() ?? '');
+            const dest = plain([label, model].filter(Boolean).join(' / '));
+            toastr.info(`${name ? `${name}: ` : ''}switched to ${dest}`, EXT_NAME);
+        };
+
+        if (!model) {
+            finish(false);
+            return;
+        }
+        const source = $src.val();
+        setTimeout(() => safeRun('model', () => {
+            if (runId === modelRunId) finish(setModelValue(source, model));
+        }), switched ? 400 : 0);
+    }), delay);
+}
+
+function profilesAvailable() {
+    return !!document.getElementById('connection_profiles');
+}
+
+function applyProfile(name, notify = true) {
+    if (!name || !profilesAvailable()) return;
+    if (switchSelect($('#connection_profiles'), name) && notify) {
+        const who = plain(getTarget()?.name);
+        toastr.info(`${who ? `${who}: ` : ''}switched to profile "${plain(name)}"`, EXT_NAME);
     }
 }
 
-// 설정 UI 미리보기용 현재 시각 문자열 (써머타임 약어 포함)
-function formatTzPreview(tz) {
-    try {
-        const text = formatWithTz(
-            tz || getLocalTimezone(),
-            {
-                year: 'numeric',
-                month: '2-digit',
-                day: '2-digit',
-                weekday: 'short',
-                hour: '2-digit',
-                minute: '2-digit',
-                timeZoneName: 'short',
-            },
-            new Date(),
-        );
-        return `Current time: ${text}`;
-    } catch {
-        return '';
-    }
+function safeRun(label, fn) {
+    try { fn(); } catch (err) { console.warn(`[${EXT_NAME}] Failed to apply ${label}`, err); }
 }
 
-/* ---------- 2. 메시지 시간 읽기 ---------- */
+function applyConnection(b, { delay = 500, notify = true } = {}) {
+    const useProfile = b?.connMode === 'profile';
+    safeRun('profile', () => applyProfile(useProfile ? b.profile : '', notify));
+    safeRun('preset', () => applyPreset(useProfile ? '' : b?.preset));
+    safeRun('model', () => applyModel(useProfile ? null : b, delay, notify));
+}
 
-// 슬래시 명령어로 만들어진 메시지 (/sendas, /comment, /sys 등)
-const SLASH_MODEL = 'slash command';
-const isSlashMade = (m) =>
-    !!m && !m.is_user && !!m.extra && (m.extra.model === SLASH_MODEL || m.extra.type === 'comment');
+function isUrlValue(v) {
+    return /^(https?:|data:|\/)/i.test(v);
+}
 
-// 숨김(/hide), 시스템 메시지는 항상 제외. 슬래시 명령어 메시지는 ignoreSlashCommands 설정을 따른다
-const isExcluded = (m, s = getSettings()) =>
-    !m || m.is_system || (s.ignoreSlashCommands && isSlashMade(m));
+function bgValueToUrl(value) {
+    return isUrlValue(value) ? value : getBackgroundPath(value);
+}
 
-// send_date 파싱 결과 캐시 (원문 -> epoch ms | null). 같은 메시지를 매 생성마다 다시 파싱하지 않는다.
-const timeCache = new Map();
+// ---- ST 배경 Lock 과 직접 연동 ----
 
-// 확실한 형식부터 엄격하게 시도하고, 관대한 new Date() 는 맨 마지막에 둔다
-// (먼저 두면 알 수 없는 문자열이 엉뚱한 시각으로 '유효하게' 읽힐 수 있음)
-function parseSendDate(raw) {
-    const moment = getMoment();
-    if (typeof raw === 'number') {
-        const t = moment(raw);
-        return t.isValid() ? t : null;
+function toLockValue(value) {
+    return `url("${bgValueToUrl(value).replace(/"/g, '%22')}")`;
+}
+
+function parseLock(lock) {
+    const m = /^url\((["']?)(.*)\1\)$/.exec(lock.trim());
+    if (!m) return null;
+    const inner = m[2];
+    if (inner.startsWith('backgrounds/')) {
+        try { return decodeURIComponent(inner.slice('backgrounds/'.length)); } catch { return null; }
     }
-    const str = String(raw);
-
-    // 구버전: "2024-1-1 @12h 30m 15s 123ms"
-    const legacy = str.match(/(\d{4})-(\d+)-(\d+) @(\d+)h (\d+)m (\d+)s/);
-    if (legacy) {
-        const t = moment([+legacy[1], +legacy[2] - 1, +legacy[3], +legacy[4], +legacy[5], +legacy[6]]);
-        if (t.isValid()) return t;
-    }
-
-    const attempts = [
-        () => moment(str, moment.ISO_8601, true),
-        () => moment(str, 'LL LT'), // "January 1, 2024 12:30pm"
-        () => moment(new Date(str)),
-    ];
-    for (const attempt of attempts) {
-        const t = attempt();
-        if (t?.isValid()) return t;
-    }
+    if (/^https?:/i.test(inner) || inner.startsWith('/')) return inner.replace(/%22/g, '"');
     return null;
 }
 
-function getTime(msg) {
-    const raw = msg?.send_date;
-    if (!raw) return null;
-    let ms = timeCache.get(raw);
-    if (ms === undefined) {
-        const t = parseSendDate(raw);
-        ms = t ? t.valueOf() : null;
-        if (timeCache.size >= 5000) timeCache.clear();
-        timeCache.set(raw, ms);
+function getChatLock() {
+    return chat_metadata[BG_METADATA_KEY] ?? '';
+}
+
+function highlightLocked() {
+    $('.bg_example.locked-background').removeClass('locked-background');
+    const lock = getChatLock();
+    if (!lock) return;
+    $('.bg_example').filter(function () { return $(this).data('url') === lock; }).addClass('locked-background');
+}
+
+function setChatLock(lockValue) {
+    chat_metadata[BG_METADATA_KEY] = lockValue;
+    saveMetadataDebounced();
+    $('#bg1').css('background-image', lockValue);
+    highlightLocked();
+}
+
+function clearChatLock() {
+    delete chat_metadata[BG_METADATA_KEY];
+    saveMetadataDebounced();
+    $('#bg1').css('background-image', backgroundsModule.background_settings?.url ?? '');
+    highlightLocked();
+}
+
+function releaseLockFor(value) {
+    if (value && getChatLock() === toLockValue(value)) clearChatLock();
+}
+
+const BG_PRELOAD_MAX = 5; // 풀해상도 디코드 비트맵이라 메모리 부담이 커서 낮게 유지
+const bgPreloaded = new Map();
+
+function preloadBackground(value) {
+    if (!value || !getSettings().bgPreload) return;
+    const url = bgValueToUrl(value);
+    const existing = bgPreloaded.get(url);
+    if (existing) {
+        bgPreloaded.delete(url);
+        bgPreloaded.set(url, existing);
+        return;
     }
-    return ms === null ? null : getMoment()(ms);
+    const img = new Image();
+    img.decoding = 'async';
+    img.src = url;
+    img.decode().catch(() => {});
+    bgPreloaded.set(url, img);
+    while (bgPreloaded.size > BG_PRELOAD_MAX) bgPreloaded.delete(bgPreloaded.keys().next().value);
 }
 
+let preloadRunId = 0;
 
-/* ---------- 3. 간격 문장 만들기 ---------- */
-
-// 3700초 -> "1 hour", 90000초 -> "1 day 1 hour"
-function formatGap(totalSec) {
-    const sec = Math.max(0, Math.round(totalSec));
-    const days = Math.floor(sec / 86400);
-    const hours = Math.floor((sec % 86400) / 3600);
-    const mins = Math.floor((sec % 3600) / 60);
-
-    const unit = (n, word) => `${n} ${word}${n > 1 ? 's' : ''}`;
-    const parts = [];
-    if (days) parts.push(unit(days, 'day'));
-    if (hours) parts.push(unit(hours, 'hour'));
-    if (mins && !days) parts.push(unit(mins, 'minute')); // 며칠 단위면 분은 생략
-
-    return parts.length ? parts.join(' ') : unit(sec, 'second');
-}
-
-// {{gap}} 같은 우리 변수를 먼저 치환하고, {{user}} 등은 ST에게 맡긴다
-function fillTemplate(tpl, vars) {
-    let out = tpl;
-    for (const [k, v] of Object.entries(vars)) {
-        out = out.replaceAll(`{{${k}}}`, v);
-    }
-    const c = ctx();
-    return c.substituteParams ? c.substituteParams(out) : out;
-}
-
-
-/* ---------- 4. 인터셉터 ---------- */
-
-const VALID_POS = [BEFORE_PROMPT, IN_PROMPT, IN_CHAT];
-
-// 위치/Depth/Role 설정값을 검증해 setExtensionPrompt 인자로 만든다 (Message Gap / Real-Time 공용)
-function slotParams(s, posKey, depthKey, roleKey) {
-    const pos = VALID_POS.includes(Number(s[posKey])) ? Number(s[posKey]) : IN_CHAT;
-    return {
-        pos,
-        depth: Math.max(0, Number(s[depthKey]) || 0),
-        role: Number(s[roleKey]) || 0,
+function preloadBoundBackgrounds(delay = 1500) {
+    const runId = ++preloadRunId;
+    const cur = getCurrentBinding();
+    const curBg = (cur && isTargetEnabled()) ? cur.background : '';
+    const bound = Object.entries(getSettings().bindings)
+        .filter(([key, b]) => b.background && isKeyEnabled(key))
+        .map(([, b]) => b.background);
+    const values = [...new Set([curBg, ...bound].filter(Boolean))].slice(0, BG_PRELOAD_MAX);
+    let i = 0;
+    const step = () => {
+        if (runId !== preloadRunId || i >= values.length || !getSettings().bgPreload) return;
+        preloadBackground(values[i++]);
+        setTimeout(step, 300);
     };
+    setTimeout(step, delay);
 }
 
-function setNote(text, s = getSettings()) {
-    const { pos, depth, role } = slotParams(s, 'gapPos', 'gapDepth', 'gapRole');
-    ctx().setExtensionPrompt(PROMPT_SLOT, text, pos, depth, false, role);
+function applyBackground(value) {
+    if (!value || !getCurrentChatId()) return;
+    preloadBackground(value);
+    const wanted = toLockValue(value);
+    const current = getChatLock();
+    if (current === wanted) return;
+    if (current && parseLock(current) === null) return;
+    setChatLock(wanted);
 }
 
-function setRealtime(text, s = getSettings(), tz = '') {
-    const c = ctx();
-    const { pos, depth, role } = slotParams(s, 'realtimePos', 'realtimeDepth', 'realtimeRole');
-    const zonedText = text ? applyTimezoneMacros(text, tz) : '';
-    const resolved = zonedText && c.substituteParams ? c.substituteParams(zonedText) : zonedText;
-    c.setExtensionPrompt(REALTIME_SLOT, resolved, pos, depth, false, role);
-}
-
-// 각 메시지 앞에 시간 붙이기. chat은 프롬프트용 사본이라 원본 채팅은 안 바뀐다.
-// (moment.js에서 [...]는 리터럴 이스케프라, 사용자가 대괄호로 감싸 입력한 경우에도 날짜가 정상 치환되게 처리)
-function formatStamp(zoned, fmt) {
-    if (fmt.startsWith('[') && fmt.endsWith(']') && fmt.length > 2) {
-        return `[${zoned.format(fmt.slice(1, -1))}]`;
-    }
-    return zoned.format(fmt);
-}
-
-// 스탬프 문자열 캐시 (send_date -> 완성된 문자열). 과거 메시지의 시각은 안 바뀌니
-// tz/포맷이 그대로면 매 생성마다 다시 계산할 필요가 없다.
-const stampCache = new Map();
-let stampCacheKey = '';
-
-function getStampText(msg, tz, fmt) {
-    const raw = msg.send_date;
-    if (!raw) return '';
-    const key = `${tz}|${fmt}`;
-    if (key !== stampCacheKey) {
-        stampCache.clear();
-        stampCacheKey = key;
-    }
-    let text = stampCache.get(raw);
-    if (text === undefined) {
-        const t = getTime(msg);
-        text = t ? formatStamp(toZonedMoment(t, tz), fmt) : '';
-        if (stampCache.size >= 5000) stampCache.clear();
-        stampCache.set(raw, text);
-    }
-    return text;
-}
-
-function addStamps(chat, s, tz = '') {
-    const n = Math.floor(Number(s.stampLastN)) || 0;
-    const start = n > 0 ? Math.max(0, chat.length - n) : 0;
-    const fmt = String(s.stampFormat ?? '') || DEFAULTS.stampFormat; // 빈 포맷이면 moment 기본(ISO)이 찍히는 걸 방지
-    for (let i = start; i < chat.length; i++) {
-        const msg = chat[i];
-        if (isExcluded(msg, s) || typeof msg.mes !== 'string' || !msg.mes) continue; // 빈 메시지에 스탬프만 남는 것 방지
-        const stamp = getStampText(msg, tz, fmt);
-        if (stamp) msg.mes = `${stamp}\n${msg.mes}`;
-    }
-}
-
-// moment.js 포맷 문자열을 정규식 패턴으로 변환 (AI가 따라 출력한 타임스탬프 제거용)
-// 맨 앞 \[...\] 는 moment 의 리터럴 이스케이프 (예: "YYYY-MM-DD [at] HH:mm")
-const STAMP_TOKEN_RE =
-    /\[[^\]]*\]|YYYY|YY|MMMM|MMM|MM|M|Do|DD|D|dddd|ddd|dd|d|HH|H|hh|h|mm|m|ss|s|SSS|A|a|ZZ|Z|\s+|./g;
-const STAMP_TOKEN_MAP = {
-    YYYY: '\\d{4}',
-    YY: '\\d{2}',
-    MMMM: '[A-Za-z가-힣]{1,24}',
-    MMM: '[A-Za-z가-힣]{1,4}\\.?',
-    MM: '(?:0[1-9]|1[0-2])',
-    M: '(?:1[0-2]|[1-9])',
-    Do: '(?:3[01]|[12]\\d|[1-9])(?:st|nd|rd|th)?',
-    DD: '(?:0[1-9]|[12]\\d|3[01])',
-    D: '(?:3[01]|[12]\\d|[1-9])',
-    dddd: '[A-Za-z가-힣]{1,24}',
-    ddd: '[A-Za-z가-힣]{1,4}\\.?',
-    dd: '[A-Za-z가-힣]{1,2}',
-    d: '[0-6]',
-    HH: '(?:[01]\\d|2[0-3])',
-    H: '(?:2[0-3]|1\\d|\\d)',
-    hh: '(?:0[1-9]|1[0-2])',
-    h: '(?:1[0-2]|[1-9])',
-    mm: '[0-5]\\d',
-    m: '[0-5]?\\d',
-    ss: '[0-5]\\d',
-    s: '[0-5]?\\d',
-    SSS: '\\d{3}',
-    A: '(?:AM|PM|am|pm|오전|오후)',
-    a: '(?:AM|PM|am|pm|오전|오후)',
-    ZZ: '[+-]\\d{2}:?\\d{2}',
-    Z: '[+-]\\d{2}:?\\d{2}',
-};
-
-function escapeRegex(str) {
-    return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-let cachedStampFmt = null;
-let cachedStampRe = null;
-
-function buildStampRegex(fmt) {
-    const trimmed = String(fmt || '').trim();
-    if (!trimmed) return null;
-    if (trimmed === cachedStampFmt) return cachedStampRe;
-
-    const wrapped = trimmed.startsWith('[') && trimmed.endsWith(']') && trimmed.length > 2;
-    const inner = wrapped ? trimmed.slice(1, -1) : trimmed;
-
-    let hasToken = false;
-    const body = inner.replace(STAMP_TOKEN_RE, (tok) => {
-        if (tok.length > 2 && tok.startsWith('[') && tok.endsWith(']')) return escapeRegex(tok.slice(1, -1));
-        if (STAMP_TOKEN_MAP[tok]) {
-            hasToken = true;
-            return STAMP_TOKEN_MAP[tok];
-        }
-        if (/^\s+$/.test(tok)) return '[ \\t]+';
-        return escapeRegex(tok);
-    });
-
-    cachedStampFmt = trimmed;
-    if (!hasToken) {
-        cachedStampRe = null;
-        return null;
-    }
-
-    const core = wrapped ? `\\[${body}\\]` : `(?:\\[${body}\\]|${body})`;
-    // 단독 줄이면 줄바꿈까지 제거, 문장 앞/중간이면 뒤따르는 공백까지 깔끔히 제거
-    cachedStampRe = new RegExp(`(?:^[ \\t]*${core}[ \\t]*(?:\\r?\\n|$)|${core}[ \\t]*)`, 'gm');
-    return cachedStampRe;
-}
-
-function stripEchoedStamp(text, fmt) {
-    const re = buildStampRegex(fmt);
-    if (!re) return text;
-    return text.replace(re, '').replace(/^\s*\r?\n/, '');
-}
-
-function onMessageReceived(messageId) {
+function syncBindingFromLock(action) {
     const s = getSettings();
-    if (!isTargetEnabled() || !s.stamp || !s.stripEchoedStamp) return;
-
-    const c = ctx();
-    const msg = c.chat?.[messageId];
-    if (!msg || msg.is_user || isExcluded(msg, s) || typeof msg.mes !== 'string') return;
-
-    const cleaned = stripEchoedStamp(msg.mes, s.stampFormat);
-    if (cleaned === msg.mes) return;
-
-    msg.mes = cleaned;
-    if (Array.isArray(msg.swipes) && typeof msg.swipe_id === 'number') {
-        msg.swipes[msg.swipe_id] = cleaned;
-    }
-    if (typeof c.updateMessageBlock === 'function' && document.querySelector(`.mes[mesid="${messageId}"]`)) {
-        c.updateMessageBlock(messageId, msg);
-    }
-    c.saveChat?.();
-}
-
-// 템플릿이 {{now}} 를 쓸 때만 계산한다 (UI 변수 목록엔 없는 숨은 변수라 기존 사용자 호환용)
-function nowVars(tpl, tz) {
-    return tpl.includes('{{now}}')
-        ? { now: toZonedMoment(getMoment()(), tz).format('YYYY-MM-DD dddd HH:mm') }
-        : {};
-}
-
-// 알림이 필요 없으면 '' 반환 (뒤에서 유효한 메시지 2개만 찾고 중단 → 보통 O(1))
-function buildGapNote(chat, s, tz = '') {
-    let last = null;
-    let prev = null;
-    for (let i = chat.length - 1; i >= 0; i--) {
-        const m = chat[i];
-        if (isExcluded(m, s)) continue;
-        if (!last) last = m;
-        else {
-            prev = m;
-            break;
+    const target = getTarget();
+    const saved = getCurrentBinding(target);
+    if (saved?.background && isTargetEnabled(target)) {
+        const lock = getChatLock();
+        let changed = false;
+        if (lock) {
+            const file = parseLock(lock);
+            if (file && file !== saved.background) {
+                saved.background = file;
+                changed = true;
+            }
+        } else if (action === 'unlock') {
+            saved.background = '';
+            if (isEmptyBinding(saved)) delete s.bindings[target.key];
+            changed = true;
+        }
+        if (changed) {
+            saveSettings();
+            refreshBgPanel();
+            return;
         }
     }
-    if (!last) return '';
-
-    if (last.is_user) {
-        // 유저가 늦게 답장: 캐릭터 마지막 메시지 -> 유저 메시지
-        if (!prev || prev.is_user) return '';
-        const from = getTime(prev);
-        const to = getTime(last);
-        if (!from || !to) return '';
-
-        const gap = to.diff(from, 'seconds');
-        if (gap < s.minGapSec) return '';
-        return fillTemplate(s.tplUserDelay, {
-            ...nowVars(s.tplUserDelay, tz),
-            gap: formatGap(gap),
-            char: prev.name,
-        });
-    }
-
-    // 유저 답장 없이 캐릭터가 이어서 보내는 경우: 캐릭터 마지막 메시지 -> 지금
-    const from = getTime(last);
-    if (!from) return '';
-
-    const gap = getMoment()().diff(from, 'seconds');
-    if (gap < s.minGapSec) return '';
-    return fillTemplate(s.tplSelfContinuous, {
-        ...nowVars(s.tplSelfContinuous, tz),
-        gap: formatGap(gap),
-        char: last.name,
-    });
+    updateLockStatus();
 }
 
-async function onGenerate(chat, _contextSize, _abort, type) {
-    // 확장 쪽 오류가 생성 자체를 막으면 안 되므로 전체를 감싼다
+function hookBackgroundPanel() {
+    const panel = document.getElementById('Backgrounds');
+    if (!panel) {
+        console.warn(`[${EXT_NAME}] Could not find #Backgrounds, so background lock sync is disabled.`);
+        return;
+    }
+    const syncLater = debounce(syncBindingFromLock, 150);
+    panel.addEventListener('click', (e) => {
+        if (!e.target.closest('.bg_example')) return;
+        const action = e.target.closest('.jg-button')?.getAttribute('data-action') ?? '';
+        if (action && action !== 'lock' && action !== 'unlock') return;
+        syncLater(action);
+    }, true);
+}
+
+function commitBackground(value) {
+    const prev = getCurrentBinding()?.background || '';
+    if (prev === value) return;
+    if (!updateBinding({ background: value })) return;
+
+    if (value) applyBackground(value);
+    else releaseLockFor(prev);
+    updateLockStatus();
+}
+
+// 적용 중인 추가 CSS <style> 들 (목록 순서대로)
+const cssEls = new Map();
+let appliedCss = [];
+
+function bumpCssToEnd() {
+    if (!appliedCss.length) return;
+    let node = document.head.lastElementChild;
+    let inPlace = true;
+    for (let i = appliedCss.length - 1; i >= 0; i--) {
+        if (appliedCss[i] !== node) { inPlace = false; break; }
+        node = node.previousElementSibling;
+    }
+    if (!inPlace) appliedCss.forEach(el => document.head.append(el));
+}
+
+const scheduleCssBump = debounce(bumpCssToEnd, 200);
+
+function applyCss(snippets = []) {
+    const ordered = [];
+    const keep = new Set();
+    for (const sn of snippets) {
+        const css = sn.css ?? '';
+        if (!sn.enabled || !css.trim()) continue;
+        let el = cssEls.get(sn.id);
+        if (!el) {
+            el = document.createElement('style');
+            el.setAttribute(CSS_TAG_ATTR, sn.id);
+            cssEls.set(sn.id, el);
+            document.head.append(el);
+        }
+        if (el.textContent !== css) el.textContent = css;
+        keep.add(sn.id);
+        ordered.push(el);
+    }
+    for (const [id, el] of cssEls) {
+        if (keep.has(id)) continue;
+        el.remove();
+        cssEls.delete(id);
+    }
+
+    const inOrder = ordered.every((el, i) =>
+        i === 0 || (ordered[i - 1].compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));
+    if (!inOrder) ordered.forEach(el => document.head.append(el));
+    appliedCss = ordered;
+}
+
+function newCssId() {
+    return 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+
+function applyForCurrent(qrDelay = 700, force = false) {
+    clearTimeout(qrTimer); // 이전 대상의 QR 예약이 남아 지금 채팅에 적용되는 것을 막는다
+    const target = getTarget();
+    const saved = getCurrentBinding(target);
+    const b = (saved && isTargetEnabled(target)) ? saved : null;
+
+    safeRun('background', () => applyBackground(b?.background));
+    safeRun('theme', () => applyTheme(b?.theme));
+    safeRun('connection', () => applyConnection(b));
+    safeRun('css', () => applyCss(b?.cssSnippets));
+    if (b && target) safeRun('QR', () => scheduleQr(target, b, qrDelay, force));
+}
+
+// ------------------------------------------------------------------
+// 배경 갤러리
+// ------------------------------------------------------------------
+
+function defaultThumb(file) {
+    return `thumbnail?type=bg&file=${encodeURIComponent(file)}`;
+}
+
+function scrapeBackgrounds() {
+    const out = [];
+    const seen = new Set();
+    document.querySelectorAll('#bg_menu_content .bg_example').forEach(el => {
+        const file = el.getAttribute('bgfile');
+        if (!file || seen.has(file)) return;
+        seen.add(file);
+
+        let thumb = el.querySelector('img')?.src ?? '';
+        if (!thumb) {
+            const inner = el.querySelector('.bg_example_img') ?? el;
+            const bg = inner.style.backgroundImage || getComputedStyle(inner).backgroundImage;
+            thumb = /url\(["']?(.*?)["']?\)/.exec(bg)?.[1] ?? '';
+        }
+        out.push({ file, thumb: thumb || defaultThumb(file) });
+    });
+    return out;
+}
+
+async function fetchBackgroundsFromApi() {
     try {
-        const s = getSettings();
-        setNote('');     // 이전 알림이 남아있지 않게 항상 먼저 비운다
-        setRealtime(''); // 리얼타임 프롬프트도 먼저 비운다
-
-        if (type === 'quiet' || type === 'impersonate') return;
-        if (!chat?.length || !isTargetEnabled()) return;
-
-        const tz = getTargetTimezone();
-        if (s.realtime && s.realtimeTpl?.trim()) setRealtime(s.realtimeTpl, s, tz);
-        if (s.stamp) addStamps(chat, s, tz);
-        // Continue 는 같은 메시지를 이어 쓰는 것이라 "답장이 없었다" 알림이 의미 없음
-        if (s.gapNotice && type !== 'continue') setNote(buildGapNote(chat, s, tz), s);
+        const res = await fetch('/api/backgrounds/all', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({}),
+        });
+        if (!res.ok) throw new Error(res.statusText);
+        const data = await res.json();
+        const list = Array.isArray(data) ? data : (data.images ?? []);
+        return list
+            .map(x => typeof x === 'string' ? x : (x.filename ?? x.name ?? x.file))
+            .filter(Boolean)
+            .map(file => ({ file, thumb: defaultThumb(file) }));
     } catch (err) {
-        console.warn('[Toast] prompt injection failed:', err);
+        console.warn(`[${EXT_NAME}] Failed to fetch backgrounds from the API`, err);
+        return [];
     }
 }
 
+let backgroundListSig = '';
 
-/* ---------- 5. 설정 UI ---------- */
-// 패널 디자인 가이드(ST-extension-panel-design-guide.md) 기준, CSS 접두사는 pbj-
-// 스타일은 style.css 에 있음. 아래는 고정 템플릿이고, 값은 bindPanel()에서 .value 로 채운다.
+async function loadBackgrounds(force = false) {
+    // 개수만 비교하면 이름 변경/교체를 놓치므로 파일명 목록으로 비교
+    const sig = Array.from(document.querySelectorAll('#bg_menu_content .bg_example'), (el) => el.getAttribute('bgfile') ?? '').join('\u0001');
+    if (!force && backgroundList.length && sig === backgroundListSig) return backgroundList;
 
-const BOXES_HTML = `
-<fieldset class="pbj-box">
-    <legend><i class="fa-solid fa-hourglass-half"></i>Message Gap</legend>
-    <div class="pbj-item">
-        <div class="pbj-opt pbj-tt-opt-row">
-            <label class="pbj-opt-main" for="pbj_tt_gap">
-                <span class="pbj-opt-title">Inject message time gap notice</span>
-            </label>
-            <span class="pbj-head-btns">
-                <button type="button" class="pbj-reset pbj-tt-edit-btn" id="pbj_tt_gap_edit" title="Edit notice templates" aria-label="Edit notice templates" aria-expanded="false">
-                    <i class="fa-solid fa-pencil"></i>
-                </button>
-                <label class="pbj-switch" for="pbj_tt_gap">
-                    <input type="checkbox" id="pbj_tt_gap"><span class="pbj-slider"></span>
-                </label>
-            </span>
-        </div>
-        <small class="pbj-desc">Injects a notice into the prompt showing how much time passed when a reply is delayed.</small>
-        <div class="pbj-modes" id="pbj_tt_gap_sub">
-            <div class="pbj-field pbj-field-row">
-                <label class="pbj-field-name" for="pbj_tt_min">Minimum gap</label>
-                <span class="pbj-tt-gap-input">
-                    <input type="number" id="pbj_tt_min" class="text_pole" min="0" step="any">
-                    <select id="pbj_tt_min_unit" class="text_pole" aria-label="Minimum gap unit">
-                        <option value="sec">sec</option>
-                        <option value="min">min</option>
-                        <option value="hour">hour</option>
-                        <option value="day">day</option>
-                    </select>
-                </span>
-            </div>
-            <small class="pbj-desc">No notice is injected if the gap is shorter than this. (0 = every turn)</small>
-
-            <div class="pbj-tt-pos-group">
-                <div role="radiogroup" aria-label="Injection position">
-                    <label class="pbj-radio">
-                        <input type="radio" name="pbj_tt_gap_pos" value="2">
-                        <span>Before Main Prompt / Story String</span>
-                    </label>
-                    <label class="pbj-radio">
-                        <input type="radio" name="pbj_tt_gap_pos" value="0">
-                        <span>After Main Prompt / Story String</span>
-                    </label>
-                    <label class="pbj-radio">
-                        <input type="radio" name="pbj_tt_gap_pos" value="1">
-                        <span>In-chat @ Depth</span>
-                    </label>
-                </div>
-
-                <div class="pbj-tt-depth-row" id="pbj_tt_gap_depth_row">
-                    <label class="pbj-tt-inline-field" for="pbj_tt_gap_depth">
-                        <span>Depth</span>
-                        <input type="number" id="pbj_tt_gap_depth" class="text_pole" min="0">
-                    </label>
-                    <label class="pbj-tt-inline-field" for="pbj_tt_gap_role">
-                        <span>as</span>
-                        <select id="pbj_tt_gap_role" class="text_pole">
-                            <option value="0">System</option>
-                            <option value="1">User</option>
-                            <option value="2">Assistant</option>
-                        </select>
-                    </label>
-                </div>
-            </div>
-
-            <div class="pbj-tt-tpl-editor" id="pbj_tt_gap_editor" hidden>
-                <div class="pbj-tt-tpl-group" id="pbj_tt_tpl_user_item">
-                    <div class="pbj-head pbj-head-row">
-                        <span>When you reply late</span>
-                        <span class="pbj-head-btns">
-                            <button type="button" class="pbj-reset pbj-tt-edit-btn" id="pbj_tt_tpl_user_info_btn" title="Show info" aria-label="Show info" aria-expanded="false"><i class="fa-solid fa-circle-info"></i></button>
-                            <button type="button" class="pbj-reset" id="pbj_tt_tpl_user_reset" title="Reset" aria-label="Reset"><i class="fa-solid fa-rotate-left"></i></button>
-                        </span>
-                    </div>
-                    <small class="pbj-desc" id="pbj_tt_tpl_user_info" hidden>Prompt injected when you reply after the minimum gap has passed.</small>
-                    <textarea id="pbj_tt_tpl_user" class="text_pole" rows="3"></textarea>
-                </div>
-                <div class="pbj-tt-tpl-group" id="pbj_tt_tpl_self_item">
-                    <div class="pbj-head pbj-head-row">
-                        <span>When you didn't reply</span>
-                        <span class="pbj-head-btns">
-                            <button type="button" class="pbj-reset pbj-tt-edit-btn" id="pbj_tt_tpl_self_info_btn" title="Show info" aria-label="Show info" aria-expanded="false"><i class="fa-solid fa-circle-info"></i></button>
-                            <button type="button" class="pbj-reset" id="pbj_tt_tpl_self_reset" title="Reset" aria-label="Reset"><i class="fa-solid fa-rotate-left"></i></button>
-                        </span>
-                    </div>
-                    <small class="pbj-desc" id="pbj_tt_tpl_self_info" hidden>Prompt injected when the character sends another message in a row without your reply.</small>
-                    <textarea id="pbj_tt_tpl_self" class="text_pole" rows="4"></textarea>
-                </div>
-                <small class="pbj-desc pbj-tt-vars">
-                    Available variables:
-                    <code>{{gap}}</code> elapsed time ·
-                    <code>{{char}}</code> character name ·
-                    <code>{{user}}</code> your name
-                </small>
-            </div>
-        </div>
-    </div>
-</fieldset>
-
-<fieldset class="pbj-box">
-    <legend><i class="fa-solid fa-stopwatch"></i>Real-Time</legend>
-    <div class="pbj-item">
-        <div class="pbj-opt pbj-tt-opt-row">
-            <label class="pbj-opt-main" for="pbj_tt_rt">
-                <span class="pbj-opt-title">Inject current time prompt</span>
-            </label>
-            <span class="pbj-head-btns">
-                <button type="button" class="pbj-reset pbj-tt-edit-btn" id="pbj_tt_rt_edit" title="Edit prompt" aria-label="Edit prompt" aria-expanded="false">
-                    <i class="fa-solid fa-pencil"></i>
-                </button>
-                <label class="pbj-switch" for="pbj_tt_rt">
-                    <input type="checkbox" id="pbj_tt_rt"><span class="pbj-slider"></span>
-                </label>
-            </span>
-        </div>
-        <small class="pbj-desc">Injects the current time into the prompt every turn so the AI stays aware of real time.</small>
-
-        <div class="pbj-modes" id="pbj_tt_rt_sub">
-            <div role="radiogroup" aria-label="Injection position">
-                <label class="pbj-radio">
-                    <input type="radio" name="pbj_tt_rt_pos" value="2">
-                    <span>Before Main Prompt / Story String</span>
-                </label>
-                <label class="pbj-radio">
-                    <input type="radio" name="pbj_tt_rt_pos" value="0">
-                    <span>After Main Prompt / Story String</span>
-                </label>
-                <label class="pbj-radio">
-                    <input type="radio" name="pbj_tt_rt_pos" value="1">
-                    <span>In-chat @ Depth</span>
-                </label>
-            </div>
-
-            <div class="pbj-tt-depth-row" id="pbj_tt_rt_depth_row">
-                <label class="pbj-tt-inline-field" for="pbj_tt_rt_depth">
-                    <span>Depth</span>
-                    <input type="number" id="pbj_tt_rt_depth" class="text_pole" min="0">
-                </label>
-                <label class="pbj-tt-inline-field" for="pbj_tt_rt_role">
-                    <span>as</span>
-                    <select id="pbj_tt_rt_role" class="text_pole">
-                        <option value="0">System</option>
-                        <option value="1">User</option>
-                        <option value="2">Assistant</option>
-                    </select>
-                </label>
-            </div>
-
-            <div class="pbj-tt-tpl-editor" id="pbj_tt_rt_editor" hidden>
-                <div class="pbj-head pbj-head-row">
-                    <span>Prompt to inject</span>
-                    <span class="pbj-head-btns">
-                        <button type="button" class="pbj-reset" id="pbj_tt_rt_reset" title="Reset" aria-label="Reset">
-                            <i class="fa-solid fa-rotate-left"></i>
-                        </button>
-                    </span>
-                </div>
-                <textarea id="pbj_tt_rt_tpl" class="text_pole" rows="2"></textarea>
-                <small class="pbj-desc pbj-tt-vars">
-                    Available variables:
-                    <code>{{time}}</code> time ·
-                    <code>{{date}}</code> date ·
-                    <code>{{weekday}}</code> weekday ·
-                    <code>{{isotime}}</code> 24h ·
-                    <code>{{isodate}}</code> YYYY-MM-DD ·
-                    <code>{{timezone}}</code> timezone ·
-                    <code>{{datetimeformat YYYY-MM-DD HH:mm}}</code> custom format
-                </small>
-            </div>
-        </div>
-    </div>
-    <div class="pbj-item" id="pbj_tt_tz_item">
-        <div class="pbj-opt pbj-tt-opt-row">
-            <label class="pbj-opt-main" for="pbj_tt_tz_on">
-                <span class="pbj-opt-title">Use a separate timezone for this character</span>
-            </label>
-            <span class="pbj-head-btns">
-                <button type="button" class="pbj-reset pbj-tt-edit-btn" id="pbj_tt_tz_info_btn" title="Show info" aria-label="Show info" aria-expanded="false">
-                    <i class="fa-solid fa-circle-info"></i>
-                </button>
-                <label class="pbj-switch" for="pbj_tt_tz_on">
-                    <input type="checkbox" id="pbj_tt_tz_on"><span class="pbj-slider"></span>
-                </label>
-            </span>
-        </div>
-        <small class="pbj-desc" id="pbj_tt_tz_info" hidden>When enabled, the selected timezone applies to this character only. DST is handled automatically, and timestamps and Message Gap times adjust to match.</small>
-        <div class="pbj-modes" id="pbj_tt_tz_sub">
-            <label class="pbj-field" for="pbj_tt_tz">
-                <span class="pbj-field-name">Timezone</span>
-                <select id="pbj_tt_tz" class="text_pole"></select>
-            </label>
-            <small class="pbj-desc" id="pbj_tt_tz_preview"></small>
-        </div>
-    </div>
-</fieldset>
-
-<fieldset class="pbj-box">
-    <legend><i class="fa-solid fa-clock"></i>Prompt Timestamps</legend>
-    <div class="pbj-item">
-        <label class="pbj-opt" for="pbj_tt_stamp">
-            <span class="pbj-opt-title">Add timestamps to messages</span>
-            <span class="pbj-switch"><input type="checkbox" id="pbj_tt_stamp"><span class="pbj-slider"></span></span>
-        </label>
-        <small class="pbj-desc">Prepends the date & time to each message sent to the AI. (Alters outgoing prompt only)</small>
-        <div class="pbj-modes" id="pbj_tt_stamp_sub">
-            <div class="pbj-field">
-                <div class="pbj-tt-field-head">
-                    <label class="pbj-field-name" for="pbj_tt_fmt">Date & time format</label>
-                    <button type="button" class="pbj-reset pbj-tt-edit-btn" id="pbj_tt_fmt_info_btn" title="Show info" aria-label="Show info" aria-expanded="false">
-                        <i class="fa-solid fa-circle-info"></i>
-                    </button>
-                </div>
-                <input type="text" id="pbj_tt_fmt" class="text_pole">
-            </div>
-            <small class="pbj-desc" id="pbj_tt_fmt_info" hidden>Format added before each message. Default looks like <code>2026-11-28 Sat 14:30</code>. (YYYY=year, MM=month, DD=day, ddd=weekday, HH=hour, mm=min)</small>
-            <label class="pbj-field pbj-field-row" for="pbj_tt_n">
-                <span class="pbj-field-name">Recent messages to stamp</span>
-                <input type="number" id="pbj_tt_n" class="text_pole" min="0">
-            </label>
-            <small class="pbj-desc">0 = apply to all messages.</small>
-            <label class="pbj-opt pbj-tt-sub-opt" for="pbj_tt_strip_stamp">
-                <span class="pbj-opt-title">Auto-remove date & time from AI replies</span>
-                <span class="pbj-switch"><input type="checkbox" id="pbj_tt_strip_stamp"><span class="pbj-slider"></span></span>
-            </label>
-            <small class="pbj-desc">Automatically strips matching date & time strings if the AI echoes them in new replies.</small>
-        </div>
-    </div>
-</fieldset>
-
-<fieldset class="pbj-box pbj-collapsible pbj-collapsed">
-    <legend class="pbj-toggle" tabindex="0" role="button" aria-expanded="false">
-        <i class="fa-solid fa-sliders"></i>Other Settings<i class="fa-solid fa-chevron-right pbj-chevron"></i>
-    </legend>
-    <div class="pbj-item">
-        <label class="pbj-opt" for="pbj_tt_default_on">
-            <span class="pbj-opt-title">Default on for characters</span>
-            <span class="pbj-switch"><input type="checkbox" id="pbj_tt_default_on"><span class="pbj-slider"></span></span>
-        </label>
-        <small class="pbj-desc">Applies Toast automatically to characters you haven't toggled individually.</small>
-    </div>
-    <div class="pbj-item">
-        <label class="pbj-opt" for="pbj_tt_default_group_on">
-            <span class="pbj-opt-title">Default on for groups</span>
-            <span class="pbj-switch"><input type="checkbox" id="pbj_tt_default_group_on"><span class="pbj-slider"></span></span>
-        </label>
-        <small class="pbj-desc">Applies Toast automatically to groups you haven't toggled individually.</small>
-    </div>
-    <div class="pbj-item">
-        <label class="pbj-opt" for="pbj_tt_ignore_slash">
-            <span class="pbj-opt-title">Ignore slash command messages</span>
-            <span class="pbj-switch"><input type="checkbox" id="pbj_tt_ignore_slash"><span class="pbj-slider"></span></span>
-        </label>
-        <small class="pbj-desc">Excludes messages created by slash commands (e.g. /sendas, /comment, /sys) from Message Gap, timestamps, and auto-removal.</small>
-    </div>
-    <small class="pbj-desc pbj-hint">Click to expand: default activation and slash command handling.</small>
-</fieldset>`;
-
-// 상위 토글이 꺼지면 하위 칸을 흐리게 + input 도 같이 잠근다 (키보드 조작 방지)
-function setDisabled(box, off) {
-    box.classList.toggle('pbj-disabled', off);
-    for (const f of box.querySelectorAll('input, textarea, select, button')) f.disabled = off;
+    let items = scrapeBackgrounds();
+    if (!items.length) {
+        items = await fetchBackgroundsFromApi();
+    }
+    backgroundList = items;
+    backgroundListSig = sig;
+    return items;
 }
 
-function bindPanel(wrap) {
-    const byId = (id) => wrap.querySelector(`#${id}`);
-    // 값은 즉시 메모리에 반영하고, 입력 중 연타(textarea/숫자칸)는 저장만 늦춘다
-    let saveTimer = null;
-    const flushSave = () => {
-        if (saveTimer === null) return;
-        clearTimeout(saveTimer);
-        saveTimer = null;
-        saveSettings();
-    };
-    const saveLater = () => {
-        clearTimeout(saveTimer);
-        saveTimer = setTimeout(flushSave, 400);
-    };
-    window.addEventListener('pagehide', flushSave);
-    const store = (key, value, deferred = false) => {
-        getSettings()[key] = value;
-        if (deferred) saveLater();
-        else saveSettings();
-    };
+const bgItems = new Map();
+let bgItemsSource = null;
+let bgEmptyEl = null;
+let markedBgEl = null;
 
-    // 켜짐/꺼짐이 바뀌면 의존하는 칸들의 잠금 상태를 다시 맞춘다
-    const sync = () => {
-        const s = getSettings();
+function ensureBgItems(grid) {
+    if (bgItemsSource === backgroundList) return;
+    bgItemsSource = backgroundList;
+    bgItems.clear();
+    markedBgEl = null;
 
-        // 1. Message Gap
-        byId('pbj_tt_gap_edit').disabled = !s.gapNotice;
-        setDisabled(byId('pbj_tt_gap_sub'), !s.gapNotice);
-        if (s.gapNotice) {
-            setDisabled(byId('pbj_tt_gap_depth_row'), Number(s.gapPos) !== IN_CHAT);
-        }
+    const frag = document.createDocumentFragment();
+    for (const { file, thumb } of backgroundList) {
+        const item = document.createElement('div');
+        item.className = 'cb-bg-item';
+        item.dataset.file = file;
+        item.title = file;
 
-        // 2. Real-Time
-        byId('pbj_tt_rt_edit').disabled = !s.realtime;
-        setDisabled(byId('pbj_tt_rt_sub'), !s.realtime);
-        if (s.realtime) {
-            setDisabled(byId('pbj_tt_rt_depth_row'), Number(s.realtimePos) !== IN_CHAT);
-        }
+        const img = document.createElement('img');
+        img.loading = 'lazy';
+        img.decoding = 'async';
+        img.src = thumb;
 
-        // 3. Prompt Timestamps
-        setDisabled(byId('pbj_tt_stamp_sub'), !s.stamp);
-    };
+        const name = document.createElement('span');
+        name.className = 'cb-bg-name';
+        name.textContent = file;
 
-    const bindCheck = (id, key) => {
-        const input = byId(id);
-        input.checked = !!getSettings()[key];
-        input.addEventListener('change', () => {
-            store(key, input.checked);
-            sync();
-        });
-    };
-
-    const bindValue = (id, key, isNumber = false) => {
-        const input = byId(id);
-        input.value = getSettings()[key];
-        input.addEventListener('input', () => {
-            // 숫자는 음수/소수/빈칸을 0 이상의 정수로 정리 (빈칸은 0, 즉 '전부' 로 해석되니 stampLastN 은 주의)
-            store(key, isNumber ? Math.max(0, Math.floor(Number(input.value)) || 0) : input.value, true);
-        });
-    };
-
-    // 초기화 버튼: 기본값으로 되돌림
-    const bindReset = (buttonId, inputId, key) => {
-        byId(buttonId).addEventListener('click', () => {
-            byId(inputId).value = DEFAULTS[key];
-            store(key, DEFAULTS[key]);
-        });
-    };
-
-    // 주입 위치 라디오 + Role 셀렉트 공용 바인딩 (Message Gap / Real-Time)
-    const bindPosRole = (radioName, posKey, roleId, roleKey) => {
-        for (const radio of wrap.querySelectorAll(`input[name="${radioName}"]`)) {
-            radio.checked = Number(radio.value) === Number(getSettings()[posKey]);
-            radio.addEventListener('change', () => {
-                if (!radio.checked) return;
-                store(posKey, Number(radio.value));
-                sync();
-            });
-        }
-        const roleSelect = byId(roleId);
-        roleSelect.value = String(getSettings()[roleKey]);
-        roleSelect.addEventListener('change', () => {
-            store(roleKey, Number(roleSelect.value));
-        });
-    };
-
-    // 연필 / 정보(ⓘ) 버튼: 편집창 및 부연설명 토글
-    const bindEditorToggle = (btnId, editorId, focusId) => {
-        const btn = byId(btnId);
-        const editor = byId(editorId);
-        btn.addEventListener('click', () => {
-            const open = editor.hidden;
-            editor.hidden = !open;
-            btn.setAttribute('aria-expanded', String(open));
-            btn.classList.toggle('pbj-tt-edit-active', open);
-            if (open && focusId) byId(focusId).focus();
-        });
-    };
-
-    /* --- 1. Message Gap --- */
-    bindCheck('pbj_tt_gap', 'gapNotice');
-    bindEditorToggle('pbj_tt_gap_edit', 'pbj_tt_gap_editor', 'pbj_tt_tpl_user');
-
-    // 최소 간격: 숫자 + 단위(sec/min/hour/day)를 minGapSec(초)로 환산 저장
-    const GAP_UNIT_MULT = { sec: 1, min: 60, hour: 3600, day: 86400 };
-    const minInput = byId('pbj_tt_min');
-    const minUnit = byId('pbj_tt_min_unit');
-    const initUnit = GAP_UNIT_MULT[getSettings().minGapUnit] ? getSettings().minGapUnit : 'sec';
-    minUnit.value = initUnit;
-    minInput.value = Number((getSettings().minGapSec / GAP_UNIT_MULT[initUnit]).toFixed(2));
-
-    const saveMinGap = () => {
-        const mult = GAP_UNIT_MULT[minUnit.value] || 1;
-        const val = Math.max(0, Number(minInput.value) || 0);
-        const s = getSettings();
-        s.minGapUnit = minUnit.value;
-        s.minGapSec = Math.round(val * mult);
-        saveLater();
-    };
-    minInput.addEventListener('input', saveMinGap);
-    minUnit.addEventListener('change', saveMinGap);
-
-    bindPosRole('pbj_tt_gap_pos', 'gapPos', 'pbj_tt_gap_role', 'gapRole');
-    bindValue('pbj_tt_gap_depth', 'gapDepth', true);
-    bindValue('pbj_tt_tpl_user', 'tplUserDelay');
-    bindValue('pbj_tt_tpl_self', 'tplSelfContinuous');
-    bindReset('pbj_tt_tpl_user_reset', 'pbj_tt_tpl_user', 'tplUserDelay');
-    bindReset('pbj_tt_tpl_self_reset', 'pbj_tt_tpl_self', 'tplSelfContinuous');
-    bindEditorToggle('pbj_tt_tpl_user_info_btn', 'pbj_tt_tpl_user_info');
-    bindEditorToggle('pbj_tt_tpl_self_info_btn', 'pbj_tt_tpl_self_info');
-
-    /* --- 2. Real-Time --- */
-    bindCheck('pbj_tt_rt', 'realtime');
-    bindEditorToggle('pbj_tt_rt_edit', 'pbj_tt_rt_editor', 'pbj_tt_rt_tpl');
-    bindPosRole('pbj_tt_rt_pos', 'realtimePos', 'pbj_tt_rt_role', 'realtimeRole');
-    bindValue('pbj_tt_rt_depth', 'realtimeDepth', true);
-    bindValue('pbj_tt_rt_tpl', 'realtimeTpl');
-    bindReset('pbj_tt_rt_reset', 'pbj_tt_rt_tpl', 'realtimeTpl');
-
-    // 타임존 셀렉트 채우기 (주요 시간대만)
-    bindEditorToggle('pbj_tt_tz_info_btn', 'pbj_tt_tz_info');
-    const tzOn = byId('pbj_tt_tz_on');
-    const tzSub = byId('pbj_tt_tz_sub');
-    const tzSelect = byId('pbj_tt_tz');
-    const tzPreview = byId('pbj_tt_tz_preview');
-    const fillTimezones = () => {
-        const frag = document.createDocumentFragment();
-        for (const [tz, label] of COMMON_TIMEZONES) {
-            const opt = document.createElement('option');
-            opt.value = tz;
-            opt.textContent = label;
-            frag.append(opt);
-        }
-        tzSelect.replaceChildren(frag);
-    };
-    fillTimezones();
-
-    const refreshTzUI = (target = getTarget()) => {
-        const cfg = getTargetTzConfig(target);
-        const tz = cfg.tz || COMMON_TIMEZONES[0][0];
-        if (!Array.from(tzSelect.options).some((o) => o.value === tz)) {
-            const extra = document.createElement('option');
-            extra.value = tz;
-            extra.textContent = tz;
-            tzSelect.append(extra);
-        }
-        tzOn.disabled = !target;
-        tzOn.checked = !!target && cfg.enabled;
-        tzSelect.value = tz;
-        setDisabled(tzSub, !target || !cfg.enabled);
-        tzPreview.textContent = formatTzPreview(cfg.enabled ? tz : '');
-    };
-
-    tzOn.addEventListener('change', () => {
-        const target = getTarget();
-        if (!target) return;
-        setTargetTzConfig(target, { enabled: tzOn.checked, tz: tzSelect.value });
-        refreshTzUI(target);
-    });
-
-    tzSelect.addEventListener('change', () => {
-        const target = getTarget();
-        if (!target) return;
-        setTargetTzConfig(target, { tz: tzSelect.value });
-        refreshTzUI(target);
-    });
-
-    /* --- 3. Prompt Timestamps --- */
-    bindCheck('pbj_tt_stamp', 'stamp');
-    bindValue('pbj_tt_fmt', 'stampFormat');
-    bindEditorToggle('pbj_tt_fmt_info_btn', 'pbj_tt_fmt_info');
-    bindValue('pbj_tt_n', 'stampLastN', true);
-    bindCheck('pbj_tt_strip_stamp', 'stripEchoedStamp');
-
-    /* --- 4. Other Settings --- */
-    for (const [id, key] of [
-        ['pbj_tt_default_on', 'defaultEnabled'],
-        ['pbj_tt_default_group_on', 'defaultEnabledGroup'],
-    ]) {
-        const el = byId(id);
-        el.checked = !!getSettings()[key];
-        el.addEventListener('change', () => {
-            store(key, el.checked);
-            refreshTarget();
-        });
+        item.append(img, name);
+        frag.append(item);
+        bgItems.set(file, { el: item, lower: file.toLowerCase() });
     }
-    bindCheck('pbj_tt_ignore_slash', 'ignoreSlashCommands');
+    bgEmptyEl = document.createElement('div');
+    bgEmptyEl.className = 'cb-bg-empty';
+    bgEmptyEl.hidden = true;
+    frag.append(bgEmptyEl);
+    grid.replaceChildren(frag);
+}
 
-    // 접이식 박스 (제목/안내문구 클릭 + Enter/Space)
-    for (const box of wrap.querySelectorAll('.pbj-collapsible')) {
-        const head = box.querySelector('.pbj-toggle');
-        const toggle = () => {
-            const collapsed = box.classList.toggle('pbj-collapsed');
-            head.setAttribute('aria-expanded', String(!collapsed));
-        };
-        head.addEventListener('click', toggle);
-        head.addEventListener('keydown', (e) => {
-            if (e.key !== 'Enter' && e.key !== ' ') return;
-            e.preventDefault();
-            toggle();
-        });
-        box.querySelector('.pbj-hint')?.addEventListener('click', toggle);
+function renderBgGrid() {
+    const grid = document.getElementById('cb_bg_grid');
+    if (!grid) return;
+    grid.style.setProperty('--cb-cols', getSettings().bgColumns);
+    ensureBgItems(grid);
+
+    const q = $('#cb_bg_search').val().trim().toLowerCase();
+    let shown = 0;
+    for (const { el, lower } of bgItems.values()) {
+        const hide = !!q && !lower.includes(q);
+        el.hidden = hide;
+        if (!hide) shown++;
+    }
+    bgEmptyEl.hidden = shown > 0;
+    if (!shown) {
+        bgEmptyEl.textContent = backgroundList.length
+            ? 'No matching backgrounds.'
+            : 'Could not load backgrounds. Try "Reload lists".';
+    }
+    markSelected();
+}
+
+function markSelected() {
+    markedBgEl?.classList.remove('selected');
+    markedBgEl = bgItems.get(selectedBg)?.el ?? null;
+    markedBgEl?.classList.add('selected');
+}
+
+function updateBgLabel() {
+    const url = ($('#cb_bg_url').val() ?? '').trim();
+    const value = url || selectedBg;
+    $('#cb_bg_current').text(value || '(No change)');
+    const $preview = $('#cb_bg_preview');
+    if (value) {
+        $preview.css('background-image', `url(${JSON.stringify(bgValueToUrl(value))})`).show();
+    } else {
+        $preview.hide();
+    }
+}
+
+function updateLockStatus() {
+    const lock = getChatLock();
+    const text = !lock ? 'None' : (parseLock(lock) ?? '(chat-specific background)');
+    $('#cb_bg_lock_status').text(`Current chat lock: ${text}`);
+}
+
+function refreshBgUi(b) {
+    const bgValue = b?.background ?? '';
+    if (bgValue && backgroundList.some(x => x.file === bgValue)) {
+        selectedBg = bgValue;
+        $('#cb_bg_url').val('');
+    } else {
+        selectedBg = '';
+        $('#cb_bg_url').val(bgValue);
+    }
+    if (isShown(document.getElementById('cb_bg_grid'))) renderBgGrid();
+    updateBgLabel();
+    updateLockStatus();
+}
+
+function refreshBgPanel() {
+    if (!isShown(document.getElementById('cb_bg_grid'))) return updateLockStatus();
+    refreshBgUi(getCurrentBinding());
+}
+
+// ------------------------------------------------------------------
+// QR UI
+// ------------------------------------------------------------------
+
+function refreshQrStatus(force = false) {
+    const $status = $('#cb_qr_status');
+    if (!force && !isShown($status[0])) return;
+    const api = getQrApi();
+    if (!api?.settings) {
+        $status.text('Quick Reply extension not found (it may be disabled).');
+        return;
+    }
+    const target = getTarget();
+    const join = (list) => list.join(', ') || 'None';
+    const parts = [`Global: ${join(api.listGlobalSets())}`];
+    if (target && !target.isGroup) parts.push(`Character: ${join(qrSetNames(getCharQrConfig(target)))}`);
+    parts.push(`Current chat: ${join(api.listChatSets())}`);
+    $status.text(parts.join('  |  '));
+}
+
+let qrUiReady = false;
+let refreshSeq = 0;
+
+function renderQrList(target, groupSelected) {
+    const $list = $('#cb_qr_list').empty();
+    const $hint = $('#cb_qr_hint');
+    qrUiReady = false;
+
+    if (!qrAvailable()) {
+        $hint.text('');
+        refreshQrStatus(true);
+        return;
     }
 
-    /* --- 상단 카드 머리(plate.js) 연결 --- */
+    let selected;
+    if (target.isGroup) {
+        $hint.text('Groups have no Character QR sets, so checked sets are linked to the chat automatically whenever you open a chat in this group.');
+        selected = groupSelected;
+    } else {
+        $hint.text('Checked sets are applied immediately to ST\'s Character Quick Reply Set.');
+        const cfg = getCharQrConfig(target);
+        if (!cfg) {
+            $list.append($('<div class="cb-hint">').text('Character QR settings are still loading. Please try "Reload lists" in a moment.'));
+            refreshQrStatus(true);
+            return;
+        }
+        selected = qrSetNames(cfg);
+    }
+    qrUiReady = true;
+
+    const all = listAllQrSets();
+    if (!all.length) {
+        $list.append($('<div class="cb-hint">').text('No Quick Reply sets found.'));
+    }
+    const selectedSet = new Set(selected);
+    const frag = document.createDocumentFragment();
+    for (const name of all) {
+        const label = document.createElement('label');
+        label.className = 'checkbox_label';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.value = name;
+        cb.checked = selectedSet.has(name);
+        const text = document.createElement('span');
+        text.textContent = name;
+        label.append(cb, text);
+        frag.append(label);
+    }
+    $list[0].append(frag);
+    refreshQrStatus(true);
+}
+
+// ------------------------------------------------------------------
+// UI
+// ------------------------------------------------------------------
+
+const selectFilledFrom = {};
+
+function makeOption(value, text) {
+    const o = document.createElement('option');
+    o.value = value;
+    o.textContent = text;
+    return o;
+}
+
+// 원본 <option> 들의 value+text 를 이어 붙인 시그니처 (개수만 비교하면 이름 변경을 놓친다)
+function optionsSignature(nodes) {
+    return Array.from(nodes, (o) => `${o.value}\u0002${o.textContent.trim()}`).join('\u0001');
+}
+
+function fillSelectFrom(selector, sourceSelector, emptyLabel, force, skipEmptyValue = false) {
+    const targetEl = document.querySelector(selector);
+    if (!targetEl) return;
+    const source = document.querySelectorAll(`${sourceSelector} option`);
+    const sig = optionsSignature(source);
+    if (!force && selectFilledFrom[selector] === sig) return;
+    selectFilledFrom[selector] = sig;
+
+    const frag = document.createDocumentFragment();
+    frag.append(makeOption('', emptyLabel));
+    for (const o of source) {
+        const text = o.textContent.trim();
+        if (text && !(skipEmptyValue && o.value === '')) frag.append(makeOption(text, text));
+    }
+    targetEl.replaceChildren(frag);
+}
+
+function fillSourceSelect(force) {
+    const targetEl = document.querySelector('#cb_source');
+    if (!targetEl) return;
+    const source = document.querySelectorAll('#chat_completion_source option');
+    const sig = optionsSignature(source);
+    if (!force && selectFilledFrom['#cb_source'] === sig) return;
+    selectFilledFrom['#cb_source'] = sig;
+
+    const frag = document.createDocumentFragment();
+    frag.append(makeOption('', '(No change)'));
+    for (const o of source) {
+        const text = o.textContent.trim();
+        if (o.value && text) frag.append(makeOption(o.value, text));
+    }
+    targetEl.replaceChildren(frag);
+}
+
+async function refreshUI(force = false, reloadBg = false, only = null) {
+    const panel = document.getElementById(`pbj-panel-${KEY}`) || document.querySelector('.char-binder-settings');
+    if (!force && !isShown(panel)) return;
+
+    const seq = ++refreshSeq;
+    const s = getSettings();
+    const target = getTarget();
+    const want = (section) => !only || only === section;
+
+    $('#cb_editor').toggle(!!target);
+    if (!target) return;
+
+    const b = getCurrentBinding(target) ?? {};
+
+    if (want('theme')) {
+        fillSelectFrom('#cb_theme', '#themes', '(No change)', reloadBg);
+        $('#cb_theme').val(b.theme ?? '');
+    }
+    if (want('conn')) {
+        const hasProfiles = profilesAvailable();
+        fillSelectFrom('#cb_profile', '#connection_profiles', '(No change)', reloadBg, true);
+        fillSelectFrom('#cb_preset', '#settings_preset_openai', '(No change)', reloadBg);
+        fillSourceSelect(reloadBg);
+        $('#cb_profile').val(b.profile ?? '');
+        $('#cb_preset').val(b.preset ?? '');
+        $('#cb_source').val(b.source ?? '');
+        $('#cb_model').val(b.model ?? '');
+        $('#cb_profile_hint').text(hasProfiles
+            ? 'Switches to this saved Connection Profile (API, model, templates, etc.).'
+            : 'The Connection Profiles extension was not found (it may be disabled).');
+        $('input[name="cb_conn_mode"][value="profile"]').prop('disabled', !hasProfiles);
+        setConnMode(hasProfiles ? (b.connMode ?? 'preset') : 'preset');
+    }
+    if (want('bg')) {
+        const bgBox = document.getElementById('cb_box_bg');
+        if (only === 'bg' || reloadBg || (bgBox && !bgBox.classList.contains('cb-collapsed'))) {
+            await loadBackgrounds(reloadBg);
+            if (seq !== refreshSeq || getTarget()?.key !== target.key) return;
+            $('#cb_bg_cols').val(s.bgColumns);
+            $('#cb_bg_preload').prop('checked', s.bgPreload);
+            refreshBgUi(b);
+        }
+    }
+    if (want('qr')) renderQrList(target, b.qrSets ?? []);
+    if (want('css')) renderCssList(b);
+}
+
+// ---- 항목별 즉시 반영 ----
+
+function updateBinding(patch) {
+    const s = getSettings();
+    const target = getTarget();
+    if (!target) return false;
+    const b = getCurrentBinding(target)
+        ?? { enabled: isTargetEnabled(target), theme: '', connMode: $('input[name="cb_conn_mode"]:checked').val() || 'preset', profile: '', preset: '', source: '', model: '', background: '', qrSets: [], cssSnippets: [] };
+    Object.assign(b, patch);
+    if (isEmptyBinding(b)) {
+        delete s.bindings[target.key];
+    } else {
+        s.bindings[target.key] = b;
+        s.enabledTargets[target.key] = b.enabled !== false;
+    }
+    saveSettings();
+    refreshTargetFn?.();
+    return true;
+}
+
+function commitTheme(value) {
+    if (!updateBinding({ theme: value })) return;
+    applyTheme(value);
+}
+
+function commitPreset(value) {
+    if (!updateBinding({ preset: value })) return;
+    applyPreset(value);
+}
+
+function commitModel(patch) {
+    if (!updateBinding(patch)) return;
+    const b = getCurrentBinding();
+    applyModel(isTargetEnabled() && b?.connMode !== 'profile' ? b : null, 0, false);
+}
+
+function commitProfile(value) {
+    if (!updateBinding({ profile: value })) return;
+    if (isTargetEnabled()) applyProfile(value, false);
+}
+
+function setConnMode(mode) {
+    const useProfile = mode === 'profile';
+    $(`input[name="cb_conn_mode"][value="${useProfile ? 'profile' : 'preset'}"]`).prop('checked', true);
+    for (const [id, off] of [['cb_conn_profile_item', !useProfile], ['cb_conn_preset_item', useProfile]]) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        el.inert = off;
+        el.classList.toggle('cb-disabled', off);
+    }
+}
+
+function commitConnMode(mode) {
+    setConnMode(mode);
+    if (!updateBinding({ connMode: mode })) return;
+    const b = getCurrentBinding();
+    applyConnection(isTargetEnabled() ? b : null, { delay: 0 });
+}
+
+// ---- 추가 CSS ----
+
+function renderCssList(b) {
+    const list = document.getElementById('cb_css_list');
+    if (!list) return;
+    const snippets = b?.cssSnippets ?? [];
+    if (!snippets.length) {
+        const empty = document.createElement('div');
+        empty.className = 'cb-css-empty';
+        empty.textContent = 'No CSS snippets yet. Use the button below to add one.';
+        list.replaceChildren(empty);
+        return;
+    }
+    const tpl = document.getElementById('cb_css_card_tpl').content.firstElementChild;
+    const frag = document.createDocumentFragment();
+    for (const sn of snippets) {
+        const card = tpl.cloneNode(true);
+        const open = openCssIds.has(sn.id);
+        card.dataset.id = sn.id;
+        card.classList.toggle('cb-open', open);
+        card.querySelector('.cb-css-title').textContent = sn.name || '(Untitled)';
+        card.querySelector('.cb-css-name-input').value = sn.name ?? '';
+        card.querySelector('.cb-css-on').checked = !!sn.enabled;
+        if (open) fillCssText($(card), sn);
+        frag.append(card);
+    }
+    list.replaceChildren(frag);
+}
+
+function fillCssText($card, sn) {
+    const ta = $card.find('.cb-css-text')[0];
+    if (ta.dataset.filled) return;
+    ta.value = sn.css;
+    ta.dataset.filled = '1';
+}
+
+function startCssRename($card) {
+    const $input = $card.find('.cb-css-name-input');
+    $input.data('orig', $input.val().trim());
+    $card.addClass('cb-renaming');
+    $input.trigger('focus').trigger('select');
+}
+
+function commitSnippet(id, patch, bindingKey) {
+    const currentKey = getTarget()?.key;
+    const key = bindingKey ?? currentKey;
+    const b = key ? getSettings().bindings[key] : null;
+    const sn = b?.cssSnippets?.find(x => x.id === id);
+    if (!sn) return;
+    Object.assign(sn, patch);
+    saveSettings();
+    if (key === currentKey) applyCss(b.cssSnippets);
+}
+
+function addCssSnippet() {
+    const target = getTarget();
+    if (!target) return;
+    const existing = getCurrentBinding(target)?.cssSnippets ?? [];
+    const sn = { id: newCssId(), name: `CSS ${existing.length + 1}`, css: '', enabled: true };
+    if (!updateBinding({ cssSnippets: [...existing, sn] })) return;
+    openCssIds.add(sn.id);
+    renderCssList(getCurrentBinding());
+    startCssRename($(`#cb_css_list .cb-css-card[data-id="${sn.id}"]`));
+}
+
+async function deleteCssSnippet(id) {
+    const sn = getCurrentBinding()?.cssSnippets?.find(x => x.id === id);
+    if (!sn) return;
+    const $msg = $('<div></div>').text(`Delete the CSS snippet "${sn.name || '(Untitled)'}"?`);
+    const ok = await new Popup($msg[0], POPUP_TYPE.CONFIRM, '', { okButton: 'Delete', cancelButton: 'Cancel' }).show();
+    if (ok !== POPUP_RESULT.AFFIRMATIVE) return;
+
+    // 팝업이 열려 있는 동안 대상이 바뀌었을 수 있으니 다시 읽는다
+    const b = getCurrentBinding();
+    if (!b?.cssSnippets?.some(x => x.id === id)) return;
+    const rest = b.cssSnippets.filter(x => x.id !== id);
+    openCssIds.delete(id);
+    updateBinding({ cssSnippets: rest });
+    applyCss(rest);
+    renderCssList(getCurrentBinding());
+}
+
+function commitQr() {
+    const target = getTarget();
+    if (!target || !qrUiReady || !qrAvailable()) return;
+    const checked = $('#cb_qr_list input:checked').map((_, el) => el.value).get();
+    try {
+        if (target.isGroup) {
+            const prev = getCurrentBinding(target)?.qrSets ?? [];
+            updateBinding({ qrSets: checked });
+            const cfg = getChatQrConfig();
+            if (cfg) {
+                removeQrNames(cfg, prev.filter(n => !checked.includes(n)));
+                syncQrConfig(cfg, checked, { removeMissing: false });
+            }
+        } else {
+            const cfg = getCharQrConfig(target);
+            if (!cfg) {
+                toastr.warning('Character QR settings have not loaded yet, so the change could not be applied. Please try again in a moment.', EXT_NAME);
+                return;
+            }
+            syncQrConfig(cfg, checked);
+        }
+    } catch (err) {
+        console.warn(`[${EXT_NAME}] Failed to apply QR sets`, err);
+        toastr.error('Something went wrong while applying QR sets. Please check the console.', EXT_NAME);
+    }
+    refreshQrStatus(true);
+}
+
+async function clearBinding() {
+    const s = getSettings();
+    const target = getTarget();
+    if (!target) return;
+
+    const old = getCurrentBinding(target) ?? {};
+    delete s.bindings[target.key];
+    delete s.enabledTargets[target.key];
+    for (const sn of old.cssSnippets ?? []) openCssIds.delete(sn.id);
+    saveSettings();
+
+    releaseLockFor(old.background);
+    if (target.isGroup) releaseGroupQr(old.qrSets ?? []);
+
+    applyForCurrent(0, true);
+    refreshTargetFn?.();
+    refreshUI(true);
+    toastr.info(`Removed the binding for ${plain(target.name)}.`, EXT_NAME);
+}
+
+function findOrphanBindings() {
+    const ctx = getContext();
+    const avatars = new Set(ctx.characters.map(c => c.avatar));
+    const groups = ctx.groups ?? [];
+    const groupIds = new Set(groups.map(g => String(g.id)));
+    return Object.keys(getSettings().bindings).filter(key => {
+        if (key.startsWith('group:')) {
+            return groups.length > 0 && !groupIds.has(key.slice('group:'.length));
+        }
+        return !avatars.has(key);
+    });
+}
+
+async function cleanupOrphanBindings() {
+    if (!getContext().characters.length) {
+        toastr.warning('The character list has not loaded yet. Please try again in a moment.', EXT_NAME);
+        return;
+    }
+    const orphans = findOrphanBindings();
+    if (!orphans.length) {
+        toastr.info('Nothing to clean up.', EXT_NAME);
+        return;
+    }
+
+    const $content = createPopupContent('Clean Up Leftover Settings');
+    $content.append($('<div class="cb-menu-hint"></div>').text(`Remove saved settings for ${orphans.length} deleted character(s) or group(s)?`));
+    const $list = $('<div class="cb-orphan-list"></div>').appendTo($content);
+    for (const key of orphans) {
+        const label = key.startsWith('group:') ? `Group (${key.slice('group:'.length)})` : key.replace(/\.[^.]+$/, '');
+        $list.append($('<div></div>').text(label));
+    }
+
+    const ok = await new Popup($content[0], POPUP_TYPE.CONFIRM, '', {
+        okButton: 'Clean up', cancelButton: 'Cancel', allowVerticalScrolling: true,
+    }).show();
+    if (ok !== POPUP_RESULT.AFFIRMATIVE) return;
+
+    const s = getSettings();
+    const shown = new Set(orphans);
+    const stale = findOrphanBindings().filter(key => shown.has(key));
+    for (const key of stale) {
+        delete s.bindings[key];
+        delete s.enabledTargets[key];
+    }
+    saveSettings();
+    toastr.success(`Removed ${stale.length} leftover setting(s).`, EXT_NAME);
+}
+
+const PANEL_HTML = `
+<div id="cb_editor">
+    <fieldset data-cb-section="theme" data-cb-icon="fa-solid fa-palette" data-cb-label="UI Theme" class="cb-box">
+        <legend><i class="fa-solid fa-palette"></i>UI Theme</legend>
+        <div class="cb-item">
+            <select id="cb_theme" class="text_pole"></select>
+        </div>
+    </fieldset>
+
+    <fieldset data-cb-section="conn" data-cb-icon="fa-solid fa-plug" data-cb-label="Connection" class="cb-box">
+        <legend><i class="fa-solid fa-plug"></i>Connection</legend>
+        <div class="cb-item">
+            <div class="cb-mode">
+                <label class="cb-mode-opt"><input type="radio" name="cb_conn_mode" value="profile"><span>Connection Profile</span></label>
+                <label class="cb-mode-opt"><input type="radio" name="cb_conn_mode" value="preset" checked><span>Preset + Model</span></label>
+            </div>
+            <small class="cb-desc">Only the selected mode is applied. Settings in the other mode are kept but ignored.</small>
+        </div>
+        <div class="cb-item" id="cb_conn_profile_item">
+            <div class="cb-sub-title">Connection Profile</div>
+            <select id="cb_profile" class="text_pole"></select>
+            <small id="cb_profile_hint" class="cb-hint"></small>
+        </div>
+        <div class="cb-item" id="cb_conn_preset_item">
+            <div class="cb-sub-title">Preset + Model</div>
+            <select id="cb_preset" class="text_pole"></select>
+            <select id="cb_source" class="text_pole"></select>
+            <input id="cb_model" class="text_pole" type="text" autocomplete="off"
+                   placeholder="Model name (type the provider's model ID exactly)" />
+            <small class="cb-hint">Chat Completion only. Applied in this order: preset, source, model. Leave the source on "(No change)" to enter a model for whichever source is active.</small>
+        </div>
+    </fieldset>
+
+    <fieldset data-cb-section="bg" data-cb-icon="fa-solid fa-image" data-cb-label="Background" id="cb_box_bg" class="cb-box cb-collapsible cb-collapsed">
+        <legend class="cb-toggle" tabindex="0" role="button" aria-expanded="false"><i class="fa-solid fa-image"></i>Background<i class="fa-solid fa-chevron-right cb-chevron"></i></legend>
+        <div class="cb-item">
+            <div id="cb_bg_preview" class="cb-bg-preview"></div>
+            <div class="cb-bg-selected">Selected: <b id="cb_bg_current"></b></div>
+            <div class="cb-row">
+                <input id="cb_bg_search" class="text_pole" type="text" placeholder="Search backgrounds..." />
+                <input id="cb_bg_cols" type="range" min="2" max="5" step="1" title="Thumbnail size (columns)" />
+            </div>
+            <div id="cb_bg_grid" class="cb-bg-grid"></div>
+            <input id="cb_bg_url" class="text_pole" type="text"
+                   placeholder="Or enter an image URL directly (takes priority if filled)" />
+            <small id="cb_bg_lock_status" class="cb-hint"></small>
+        </div>
+        <div class="cb-item">
+            <label class="cb-opt" for="cb_bg_preload">
+                <span class="cb-opt-title">Preload backgrounds</span>
+                <span class="cb-switch"><input type="checkbox" id="cb_bg_preload"><span class="cb-slider"></span></span>
+            </label>
+            <small class="cb-desc">Keeps bound background images loaded in memory (up to the 5 most recent) so backgrounds switch faster when you change characters. Note: this uses extra memory.</small>
+        </div>
+        <small class="cb-desc cb-fold-hint">Choose a background image and preview it.</small>
+    </fieldset>
+
+    <fieldset data-cb-section="qr" data-cb-icon="fa-solid fa-bolt" data-cb-label="Quick Reply Sets" id="cb_box_qr" class="cb-box cb-collapsible cb-collapsed">
+        <legend class="cb-toggle" tabindex="0" role="button" aria-expanded="false"><i class="fa-solid fa-bolt"></i>Quick Reply Sets<i class="fa-solid fa-chevron-right cb-chevron"></i></legend>
+        <div class="cb-item">
+            <small id="cb_qr_status" class="cb-hint"></small>
+            <div id="cb_qr_list" class="cb-qr-list"></div>
+            <small id="cb_qr_hint" class="cb-hint"></small>
+        </div>
+        <small class="cb-desc cb-fold-hint">Quick Reply sets to link to this character.</small>
+    </fieldset>
+
+    <fieldset data-cb-section="css" data-cb-icon="fa-solid fa-code" data-cb-label="Additional Custom CSS" class="cb-box cb-collapsible cb-collapsed">
+        <legend class="cb-toggle" tabindex="0" role="button" aria-expanded="false"><i class="fa-solid fa-code"></i>Additional Custom CSS<i class="fa-solid fa-chevron-right cb-chevron"></i></legend>
+        <div class="cb-item">
+            <template id="cb_css_card_tpl">
+                <div class="cb-css-card">
+                    <div class="cb-css-head">
+                        <div class="cb-css-name" role="button" tabindex="0">
+                            <i class="fa-solid fa-chevron-right cb-css-chevron"></i>
+                            <span class="cb-css-title"></span>
+                        </div>
+                        <input type="text" class="text_pole cb-css-name-input" placeholder="Name" />
+                        <i class="fa-solid fa-pencil cb-css-edit" role="button" tabindex="0" title="Rename"></i>
+                        <i class="fa-solid fa-trash-can cb-css-del" role="button" tabindex="0" title="Delete"></i>
+                        <span class="cb-switch"><input type="checkbox" class="cb-css-on"><span class="cb-slider"></span></span>
+                    </div>
+                    <div class="cb-css-body">
+                        <textarea class="text_pole textarea_compact cb-css-text" rows="6"
+                                  placeholder="e.g. #chat { font-family: serif; }"></textarea>
+                    </div>
+                </div>
+            </template>
+            <div id="cb_css_list" class="cb-css-list"></div>
+            <div id="cb_css_add" class="menu_button menu_button_icon cb-css-add">
+                <i class="fa-solid fa-plus"></i><span>Add CSS</span>
+            </div>
+            <small class="cb-desc">Applied after the theme's Custom CSS. If selectors match, this takes priority.</small>
+        </div>
+        <small class="cb-desc cb-fold-hint">CSS snippets that apply only to this character (applied after the theme CSS).</small>
+    </fieldset>
+
+    <fieldset class="cb-box cb-collapsible cb-collapsed">
+        <legend class="cb-toggle" tabindex="0" role="button" aria-expanded="false"><i class="fa-solid fa-sliders"></i>Other Settings<i class="fa-solid fa-chevron-right cb-chevron"></i></legend>
+        <div class="cb-item">
+            <label class="cb-opt" for="cb_default_on">
+                <span class="cb-opt-title">Default on for characters</span>
+                <span class="cb-switch"><input type="checkbox" id="cb_default_on"><span class="cb-slider"></span></span>
+            </label>
+            <small class="cb-desc">Enables Toast automatically for characters you haven't toggled individually.</small>
+        </div>
+        <div class="cb-item">
+            <label class="cb-opt" for="cb_default_group_on">
+                <span class="cb-opt-title">Default on for groups</span>
+                <span class="cb-switch"><input type="checkbox" id="cb_default_group_on"><span class="cb-slider"></span></span>
+            </label>
+            <small class="cb-desc">Enables Toast automatically for groups you haven't toggled individually.</small>
+        </div>
+        <small class="cb-desc cb-fold-hint">Click to expand: default activation for characters and groups.</small>
+    </fieldset>
+
+    <div class="cb-buttons">
+        <div id="cb_clear" class="menu_button menu_button_icon">
+            <i class="fa-solid fa-trash-can"></i><span>Delete binding</span>
+        </div>
+        <div id="cb_reload" class="menu_button menu_button_icon">
+            <i class="fa-solid fa-rotate"></i><span>Reload lists</span>
+        </div>
+    </div>
+</div>
+
+<div class="cb-buttons">
+    <div id="cb_cleanup" class="menu_button menu_button_icon" title="Remove settings left behind by deleted characters or groups">
+        <i class="fa-solid fa-broom"></i><span>Clean up leftover settings</span>
+    </div>
+</div>`;
+
+function buildUI() {
+    const wrap = document.createElement('div');
+    wrap.id = `pbj-${KEY}-settings`;
+    wrap.className = 'char-binder-settings';
+    wrap.innerHTML = PANEL_HTML;
+
+    const slot = document.getElementById(`pbj-panel-${KEY}`);
+    if (slot) {
+        slot.replaceChildren(wrap);
+    } else {
+        const host = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
+        if (!host || document.getElementById(wrap.id)) return;
+        const drawer = document.createElement('div');
+        drawer.className = 'inline-drawer';
+        drawer.innerHTML = `
+            <div class="inline-drawer-toggle inline-drawer-header">
+                <b>${EXT_NAME}</b>
+                <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+            </div>
+            <div class="inline-drawer-content"></div>`;
+        drawer.querySelector('.inline-drawer-content').append(wrap);
+        host.append(drawer);
+    }
+
+    // 상단 카드 머리(plate.js)의 스위치를 현재 캐릭터/그룹별 적용 토글로 연결한다
     const card = document.querySelector(`.pbj-mod[data-pbj-card="${KEY}"]`);
     const tab = document.querySelector(`.pbj-tab[data-pbj-tab="${KEY}"]`);
     const headTitle = card?.querySelector('.pbj-mod-head .pbj-head');
@@ -1088,8 +1362,6 @@ function bindPanel(wrap) {
 
     const refreshTarget = () => {
         const target = getTarget();
-        refreshTzUI(target);
-
         if (!card || !headSwitch) return;
         const on = isTargetEnabled(target);
 
@@ -1100,65 +1372,395 @@ function bindPanel(wrap) {
         tab?.classList.toggle('pbj-tab-off', !on);
 
         if (headTitle) {
-            headTitle.textContent = target ? `Toast :: ${target.name}` : 'Toast :: Tikitaka';
+            headTitle.textContent = target ? `Toast :: ${target.name}` : 'Toast :: Binder';
         }
         if (headDesc) {
             headDesc.textContent = target
-                ? `Settings for real-time tikitaka (applies to this ${target.isGroup ? 'group' : 'character'} only)`
+                ? `Bind theme, connection, background, QR & CSS (applies to this ${target.isGroup ? 'group' : 'character'} only)`
                 : 'No character selected · Open a chat to toggle';
         }
     };
+    refreshTargetFn = refreshTarget;
 
     headSwitch?.addEventListener('change', () => {
         const target = getTarget();
         if (!target) return;
         setTargetEnabled(target, headSwitch.checked);
         refreshTarget();
+        applyForCurrent(0, true);
     });
 
-    const c = ctx();
-    const chatChanged = c.event_types?.CHAT_CHANGED ?? c.eventTypes?.CHAT_CHANGED ?? 'chat_id_changed';
-    const appReady = c.event_types?.APP_READY ?? c.eventTypes?.APP_READY ?? 'app_ready';
-    c.eventSource?.on(chatChanged, refreshTarget);
-    c.eventSource?.on(appReady, refreshTarget);
-    tab?.addEventListener('click', refreshTarget);
+    tab?.addEventListener('click', () => {
+        if (!tab.classList.contains('pbj-tab-active')) return;
+        refreshTarget();
+        refreshUI(true);
+    });
 
-    refreshTarget();
-    sync();
-}
-
-function buildPanel() {
-    const wrap = document.createElement('div');
-    wrap.id = `pbj-${KEY}-settings`;
-    wrap.className = 'pbj-settings';
-
-    const slot = document.getElementById(`pbj-panel-${KEY}`);
-    if (slot) {
-        // plate.js가 만든 패널 안에는 박스만 넣는다 (바깥 드로어는 plate.js 담당)
-        wrap.innerHTML = BOXES_HTML;
-        slot.replaceChildren(wrap);
-    } else {
-        // 패널이 없으면 확장 설정창에 자기 드로어를 직접 붙인다
-        const host =
-            document.getElementById('extensions_settings2') ||
-            document.getElementById('extensions_settings');
-        if (!host || document.getElementById(wrap.id)) return;
-        wrap.innerHTML = `
-            <div class="inline-drawer">
-                <div class="inline-drawer-toggle inline-drawer-header">
-                    <b>토스트</b>
-                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
-                </div>
-                <div class="inline-drawer-content">${BOXES_HTML}</div>
-            </div>`;
-        host.append(wrap);
+    for (const [id, key] of [
+        ['cb_default_on', 'defaultEnabled'],
+        ['cb_default_group_on', 'defaultEnabledGroup'],
+    ]) {
+        const el = wrap.querySelector(`#${id}`);
+        el.checked = !!getSettings()[key];
+        el.addEventListener('change', () => {
+            getSettings()[key] = el.checked;
+            saveSettings();
+            refreshTarget();
+        });
     }
 
-    bindPanel(wrap);
+    $('#cb_bg_preload').on('change', function () {
+        const s = getSettings();
+        s.bgPreload = $(this).prop('checked');
+        saveSettings();
+        if (s.bgPreload) {
+            preloadBackground(getCurrentBinding()?.background);
+            preloadBoundBackgrounds(0);
+        } else {
+            preloadRunId++;
+            bgPreloaded.clear();
+        }
+    });
+
+    $('#cb_bg_grid').on('click', '.cb-bg-item', function () {
+        const file = this.dataset.file;
+        selectedBg = (selectedBg === file) ? '' : file;
+        $('#cb_bg_url').val('');
+        markSelected();
+        updateBgLabel();
+        commitBackground(selectedBg);
+    });
+    $('#cb_bg_search').on('input', debounce(renderBgGrid, 150));
+    $('#cb_bg_cols').on('input', function () {
+        const cols = Number($(this).val());
+        getSettings().bgColumns = cols; // 값은 즉시 반영하고, 저장은 손을 뗀 뒤(change)에만
+        document.getElementById('cb_bg_grid')?.style.setProperty('--cb-cols', cols);
+    }).on('change', () => saveSettings());
+
+    const updateBgLabelDebounced = debounce(updateBgLabel, 400);
+    $('#cb_bg_url').on('input', () => {
+        if ($('#cb_bg_url').val().trim() && selectedBg) {
+            selectedBg = '';
+            markSelected();
+        }
+        updateBgLabelDebounced();
+    });
+    $('#cb_bg_url').on('change', () => {
+        updateBgLabel();
+        commitBackground($('#cb_bg_url').val().trim() || selectedBg);
+    });
+
+    $('#cb_theme').on('change', function () { commitTheme($(this).val()); });
+    $('#cb_preset').on('change', function () { commitPreset($(this).val()); });
+    $('#cb_profile').on('change', function () { commitProfile($(this).val()); });
+    $('input[name="cb_conn_mode"]').on('change', function () { commitConnMode($(this).val()); });
+    $('#cb_source').on('change', function () { commitModel({ source: $(this).val() }); });
+    $('#cb_model').on('change', function () {
+        const model = sanitizeModelName($(this).val());
+        $(this).val(model);
+        commitModel({ model });
+    });
+    $('#cb_qr_list').on('change', 'input[type="checkbox"]', commitQr);
+    $('#cb_css_add').on('click', addCssSnippet);
+
+    const cssTimers = {};
+    const cssPending = {};
+    const debounceCss = (id, key, patch) => {
+        const timerKey = id + key;
+        clearTimeout(cssTimers[timerKey]);
+        cssPending[timerKey] = { id, patch, bindingKey: getTarget()?.key };
+        cssTimers[timerKey] = setTimeout(() => {
+            const job = cssPending[timerKey];
+            delete cssTimers[timerKey];
+            delete cssPending[timerKey];
+            if (job) commitSnippet(job.id, job.patch, job.bindingKey);
+        }, 400);
+    };
+    // 입력 직후 창을 닫아도 마지막 수정이 사라지지 않게 대기 중인 것을 즉시 확정
+    window.addEventListener('pagehide', () => {
+        for (const k of Object.keys(cssTimers)) {
+            clearTimeout(cssTimers[k]);
+            delete cssTimers[k];
+            const job = cssPending[k];
+            delete cssPending[k];
+            if (job) commitSnippet(job.id, job.patch, job.bindingKey);
+        }
+    });
+    const cardId = (el) => $(el).closest('.cb-css-card').attr('data-id');
+    $('#cb_css_list')
+        .on('click', '.cb-css-name', function () {
+            const id = cardId(this);
+            const $card = $(this).closest('.cb-css-card');
+            if ($card.toggleClass('cb-open').hasClass('cb-open')) {
+                openCssIds.add(id);
+                const sn = getCurrentBinding()?.cssSnippets?.find(x => x.id === id);
+                if (sn) fillCssText($card, sn);
+            } else {
+                openCssIds.delete(id);
+            }
+        })
+        .on('keydown', '.cb-css-name, .cb-css-del, .cb-css-edit', function (e) {
+            activateOnKey(e, () => $(this).trigger('click'));
+        })
+        .on('click', '.cb-css-del', function () { deleteCssSnippet(cardId(this)); })
+        .on('change', '.cb-css-on', function () { commitSnippet(cardId(this), { enabled: $(this).prop('checked') }); })
+        .on('click', '.cb-css-edit', function () { startCssRename($(this).closest('.cb-css-card')); })
+        .on('keydown', '.cb-css-name-input', function (e) {
+            if (e.key === 'Enter') { e.preventDefault(); this.blur(); }
+            else if (e.key === 'Escape') { e.preventDefault(); $(this).val($(this).data('orig')); this.blur(); }
+        })
+        .on('focusout', '.cb-css-name-input', function () {
+            const $input = $(this);
+            const $card = $input.closest('.cb-css-card');
+            if (!$card.hasClass('cb-renaming')) return;
+            const name = $input.val().trim();
+            const changed = name !== $input.data('orig');
+            $input.data('orig', name).val(name);
+            $card.removeClass('cb-renaming');
+            $card.find('.cb-css-title').text(name || '(Untitled)');
+            if (changed) commitSnippet(cardId(this), { name });
+        })
+        .on('input', '.cb-css-text', function () {
+            debounceCss(cardId(this), 'css', { css: $(this).val() });
+        });
+
+    $('#cb_clear').on('click', clearBinding);
+    $('#cb_cleanup').on('click', cleanupOrphanBindings);
+    $('#cb_reload').on('click', () => refreshUI(true, true));
+
+    for (const box of wrap.querySelectorAll('.cb-collapsible')) {
+        const head = box.querySelector('.cb-toggle');
+        const toggle = () => {
+            const collapsed = box.classList.toggle('cb-collapsed');
+            head.setAttribute('aria-expanded', String(!collapsed));
+            if (!collapsed && box.id === 'cb_box_qr') refreshQrStatus(true);
+            if (!collapsed && box.id === 'cb_box_bg') refreshUI(true, false, 'bg');
+        };
+        head.addEventListener('click', toggle);
+        head.addEventListener('keydown', (e) => activateOnKey(e, toggle));
+        box.querySelector('.cb-fold-hint')?.addEventListener('click', toggle);
+    }
+
+    refreshTarget();
 }
 
+// ------------------------------------------------------------------
+// 캐릭터 편집 화면 바로가기 (별 버튼 옆 이글루 아이콘 → ST 팝업 → 항목별 설정)
+// ------------------------------------------------------------------
 
-/* ---------- 시작 ---------- */
+let quickMenuBusy = false;
+
+function sectionInfo(box) {
+    const { cbSection: section, cbIcon: icon, cbLabel: label } = box.dataset;
+    return { section, icon, label };
+}
+
+function makeMenuItem(icon, label, onClick, { dim = false, note = '' } = {}) {
+    const $item = $('<div class="cb-menu-item" role="button" tabindex="0"></div>')
+        .append($('<i></i>').addClass(icon), $('<span class="cb-menu-label"></span>').text(label));
+    if (note) $item.append($('<small class="cb-menu-note"></small>').text(note));
+    if (dim) $item.addClass('cb-dim');
+    return $item
+        .on('click', onClick)
+        .on('keydown', function (e) {
+            activateOnKey(e, () => $(this).trigger('click'));
+        });
+}
+
+async function openQuickMenu() {
+    const target = getTarget();
+    if (!target || quickMenuBusy) return;
+    if (!isTargetEnabled(target)) {
+        toastr.info(`Toast is turned off for ${plain(target.name)}. Turn it on in the Toast card first.`, EXT_NAME);
+        return;
+    }
+    quickMenuBusy = true;
+    try {
+        if (target.isGroup) {
+            const pick = await openGroupMenu(target);
+            if (!pick) return;
+            if (pick.kind === 'member') {
+                await importMemberBinding(pick.avatar, pick.name);
+                return;
+            }
+        }
+        await openSectionMenu(target);
+    } finally {
+        quickMenuBusy = false;
+    }
+}
+
+async function openSectionMenu(target) {
+    const $content = createPopupContent(target.name);
+    const $list = $('<div class="cb-menu-list"></div>').appendTo($content);
+
+    const popup = createMenuPopup($content);
+    let chosen = null;
+
+    document.querySelectorAll('#cb_editor > .cb-box[data-cb-section]').forEach((box) => {
+        const { section, icon, label } = sectionInfo(box);
+        makeMenuItem(icon, label, () => { chosen = section; popup.complete(POPUP_RESULT.AFFIRMATIVE); }).appendTo($list);
+    });
+
+    await popup.show();
+    if (chosen) await openSectionPopup(chosen);
+}
+
+function getGroupMembers() {
+    const ctx = getContext();
+    const group = ctx.groups?.find(g => String(g.id) === String(ctx.groupId));
+    return (group?.members ?? []).map((avatar) => {
+        const ch = ctx.characters?.find(c => c.avatar === avatar);
+        return { avatar, name: ch?.name ?? String(avatar).replace(/\.[^.]+$/, '') };
+    });
+}
+
+function getCharacterQrNames(avatar) {
+    const names = new Set(getSettings().bindings[avatar]?.qrSets ?? []);
+    const cfg = getQrApi()?.settings?.characterConfigs?.[avatar];
+    for (const l of cfg?.setList ?? []) {
+        const n = l.set?.name;
+        if (n) names.add(n);
+    }
+    return [...names];
+}
+
+async function openGroupMenu(target) {
+    const members = getGroupMembers();
+    const $content = createPopupContent(target.name);
+    $content.append($('<div class="cb-menu-hint"></div>').text('Select a member to import that character\'s settings into this group.'));
+    const $list = $('<div class="cb-menu-list"></div>').appendTo($content);
+
+    const popup = createMenuPopup($content);
+    let picked = null;
+    const pick = (value) => { picked = value; popup.complete(POPUP_RESULT.AFFIRMATIVE); };
+
+    if (!members.length) $list.append($('<div class="cb-menu-hint"></div>').text('No members.'));
+    for (const m of members) {
+        const has = hasSavedSettings(getSettings().bindings[m.avatar], getCharacterQrNames(m.avatar));
+        makeMenuItem('fa-solid fa-user', m.name, () => pick({ kind: 'member', ...m }),
+            { dim: !has, note: has ? '' : 'No settings' }).appendTo($list);
+    }
+
+    $content.append($('<div class="cb-menu-sep"></div>'));
+    const $own = $('<div class="cb-menu-list"></div>').appendTo($content);
+    makeMenuItem('fa-solid fa-gear', 'This group\'s settings', () => pick({ kind: 'group' })).appendTo($own);
+
+    await popup.show();
+    return picked;
+}
+
+async function importMemberBinding(avatar, name) {
+    const target = getTarget();
+    if (!target?.isGroup) return;
+    const s = getSettings();
+    const src = s.bindings[avatar];
+    const qrNames = getCharacterQrNames(avatar);
+    const snippets = (src?.cssSnippets ?? []).map(sn => ({ ...sn, id: newCssId() }));
+    if (!hasSavedSettings(src, qrNames)) {
+        toastr.info(`${plain(name)} has no saved settings.`, EXT_NAME);
+        return;
+    }
+
+    // 이름은 카드 제작자가 정한 값이라 HTML 로 해석되면 안 된다 (.text() 로만 넣는다)
+    const $msg = $('<div></div>').append(
+        $('<span></span>').text(`Import ${name}'s settings (theme, connection, background, QR, CSS) into this group?`),
+        '<br>',
+        $('<span></span>').text("This will overwrite the group's existing settings."),
+    );
+    const ok = await new Popup($msg[0], POPUP_TYPE.CONFIRM, '', { okButton: 'Import', cancelButton: 'Cancel' }).show();
+    if (ok !== POPUP_RESULT.AFFIRMATIVE) return;
+
+    const prev = getCurrentBinding(target);
+    s.bindings[target.key] = {
+        enabled: true,
+        theme: src?.theme ?? '',
+        connMode: src?.connMode ?? 'preset',
+        profile: src?.profile ?? '',
+        preset: src?.preset ?? '',
+        source: src?.source ?? '',
+        model: src?.model ?? '',
+        background: src?.background ?? '',
+        qrSets: qrNames,
+        cssSnippets: snippets,
+    };
+    s.enabledTargets[target.key] = true;
+    saveSettings();
+
+    if (!src?.background) releaseLockFor(prev?.background);
+    releaseGroupQr((prev?.qrSets ?? []).filter(n => !qrNames.includes(n)));
+
+    applyForCurrent(0, true);
+    refreshTargetFn?.();
+    await refreshUI(true);
+    toastr.success(`Imported ${plain(name)}'s settings into this group.`, EXT_NAME);
+}
+
+async function openSectionPopup(section) {
+    const target = getTarget();
+    if (!target) return;
+    await refreshUI(true, false, section);
+
+    const box = document.querySelector(`#cb_editor > .cb-box[data-cb-section="${section}"]`);
+    if (!box) return;
+    const { icon, label } = sectionInfo(box);
+
+    const ph = document.createComment('cb-placeholder');
+    box.before(ph);
+    const wasCollapsed = box.classList.contains('cb-collapsed');
+    box.classList.remove('cb-collapsed');
+    box.classList.add('cb-in-modal');
+
+    const $content = createPopupContent([
+        $('<i></i>').addClass(icon),
+        $('<span></span>').text(label),
+        $('<small></small>').text(target.name),
+    ]);
+    $content.append(box);
+
+    try {
+        const popup = createMenuPopup($content, { wide: section === 'bg' });
+        const refreshWhenShown = (id, fn, tries = 8) => {
+            if (isShown(document.getElementById(id))) return fn();
+            if (tries > 0) setTimeout(() => refreshWhenShown(id, fn, tries - 1), 100);
+        };
+        requestAnimationFrame(() => {
+            if (section === 'bg') refreshWhenShown('cb_bg_grid', refreshBgPanel);
+            if (section === 'qr') refreshQrStatus(true);
+        });
+        await popup.show();
+    } finally {
+        ph.replaceWith(box);
+        box.classList.remove('cb-in-modal');
+        box.classList.toggle('cb-collapsed', wasCollapsed);
+        box.querySelector('.cb-toggle')?.setAttribute('aria-expanded', String(!wasCollapsed));
+    }
+}
+
+function installQuickButton() {
+    const spots = [
+        ['#favorite_button', 'cb_quick_button'],
+        ['#group_favorite_button', 'cb_quick_button_group'],
+    ];
+    for (const [starSel, id] of spots) {
+        if (document.getElementById(id)) continue;
+        const $star = $(starSel);
+        if (!$star.length) {
+            console.warn(`[${EXT_NAME}] Could not find ${starSel}, so the shortcut icon was not added.`);
+            continue;
+        }
+        const $btn = $(`<div id="${id}" class="menu_button fa-solid fa-igloo interactable" tabindex="0" title="${EXT_NAME}"></div>`);
+        $btn.on('click', openQuickMenu);
+        $btn.on('keydown', function (e) {
+            activateOnKey(e, () => $(this).trigger('click'));
+        });
+        $star.after($btn);
+    }
+}
+
+// ------------------------------------------------------------------
+// 시작
+// ------------------------------------------------------------------
 
 let initialized = false;
 
@@ -1166,9 +1768,22 @@ export function init() {
     if (initialized) return;
     initialized = true;
 
-    buildPanel();
-    registerInterceptor(onGenerate); // 캐릭터별 토글을 새로고침 없이 즉시 반영하려면 인터셉터는 항상 등록
-    const c = ctx();
-    const msgReceived = c.event_types?.MESSAGE_RECEIVED ?? c.eventTypes?.MESSAGE_RECEIVED ?? 'message_received';
-    c.eventSource?.on(msgReceived, onMessageReceived);
+    migrateOldSettings();
+    buildUI();
+    installQuickButton();
+    hookBackgroundPanel();
+
+    const refreshUiLater = debounce(() => refreshUI(), 800);
+    eventSource.on(event_types.CHAT_CHANGED, () => {
+        refreshTargetFn?.();
+        applyForCurrent();
+        refreshUiLater();
+    });
+    if (event_types.APP_READY) {
+        eventSource.on(event_types.APP_READY, () => refreshTargetFn?.());
+    }
+
+    applyForCurrent();
+    refreshUI();
+    preloadBoundBackgrounds();
 }

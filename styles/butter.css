@@ -1,4 +1,4 @@
-/* Butter - PB&J Character Expressions + Inline Expression 전용 스타일
+/* Butter - PB&J Character Expressions 전용 스타일
    (공통 패널 스타일은 ../style.css 에 있음) */
 
 #pbj-butter-settings .pbj-bt-input-row {
@@ -99,10 +99,8 @@
     font-size: 0.92em;
 }
 
-/* ===== 감정표현 LLM / Inline Prompt 탭 ===== */
-#ad_llm_tabs,
-#ad_inline_tabs,
-#ad_inline_llm_tabs {
+/* ===== 감정표현 LLM Prompt 탭 (Butter & Jelly 공용 행 레이아웃) ===== */
+#ad_llm_tabs {
     margin: calc(var(--pbj-sp) * 2) 0;
 }
 
@@ -116,11 +114,6 @@
 
 .ad-llm-row .alterdesc-name {
     max-width: 180px;
-}
-
-/* 인라인 이미지 일괄 제거 버튼 */
-#ad_inline_clear {
-    margin-top: calc(var(--pbj-sp) * 2);
 }
 
 /* ===== 스프라이트 이름 변경 / 삭제 모달 ===== */
@@ -211,33 +204,6 @@
     filter: brightness(1.08);
 }
 
-/* ===== 인라인 감정 이미지 (답변 속 [expr:라벨] 교체) ===== */
-.mes_text img.ad-inline-img {
-    display: block;
-    width: var(--ad-iw-pc, 45%);
-    max-width: 100%;
-    height: auto;
-    margin: 1em auto;
-    border-radius: 10px !important;
-    object-fit: contain;
-}
-
-@media (max-width: 1024px) {
-    .mes_text img.ad-inline-img { width: var(--ad-iw-tablet, 60%); }
-}
-
-@media (max-width: 600px) {
-    .mes_text img.ad-inline-img { width: var(--ad-iw-phone, 100%); }
-}
-
-.mes_text img.ad-inline-img:not([src]) {
-    display: none;
-}
-
-.mes_text img.ad-inline-img[data-ad-api] {
-    margin-top: 1em;
-}
-
 /* ===== 완성본 즉시 표시 (스트리밍 미사용 시) ===== */
 .mes.ad-holding {
     display: none !important;
@@ -320,16 +286,4 @@
     margin-top: calc(var(--pbj-sp) * 2.5);
     padding-top: calc(var(--pbj-sp) * 2);
     border-top: 1px solid var(--pbj-line);
-}
-
-#pbj-butter-settings .pbj-bt-member-badge {
-    display: inline-block;
-    margin-left: 6px;
-    padding: 1px 7px;
-    border-radius: 999px;
-    border: 1px solid var(--pbj-accent);
-    font-size: 0.8em;
-    font-weight: 500;
-    opacity: 0.9;
-    vertical-align: middle;
 }
